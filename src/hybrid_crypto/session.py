@@ -38,6 +38,7 @@ def seal(records, session_id, shop_id, shop_public, issuer_private, previous=Non
         old = authenticated_metadata(previous, issuer_public)
         if (old["session_id"], old["shop_id"]) != (session_id, shop_id):
             raise ValueError("Phien truoc khong cung ma phien va shop")
+        # tang so version
         version, previous_hash = old["version"] + 1, integrity.session_hash(previous)
     # ky metadata
     meta = {"session_id": session_id, 
@@ -51,7 +52,7 @@ def seal(records, session_id, shop_id, shop_public, issuer_private, previous=Non
     meta["merkle_root"] = root
     # ma hoa tung ban ghi
     encrypted = [crypto.encrypt(canonical(record), shop_public, record_bytes_context(meta, i)) for i, record in enumerate(records)]
-    # ky thong tin session
+    # ky thong tin session -> giup shop xac minh thong tin nay bang public key
     return {"format": "cod-session-v1", 
             "metadata": meta, 
             "signature": crypto.sign(canonical(meta), issuer_private), 

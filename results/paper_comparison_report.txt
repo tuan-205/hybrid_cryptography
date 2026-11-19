@@ -1,0 +1,67 @@
+================================================================================
+   BÁO CÁO THỰC NGHIỆM & ĐỐI SÁNH VỚI BÀI BÁO (FAUZI VÀ CỘNG SỰ, IJECE 2025)   
+================================================================================
+Thời gian chạy thực nghiệm: 2026-11-19 09:47:10
+Merkle Root (10 khối gốc) : e92cccaa6dc897b94c9e7c80e15e937d950dad32c6a3fc7edddc7a8f33906374
+
+--------------------------------------------------------------------------------
+5.1. KIỂM TRA TÍNH TOÀN VẸN (INTEGRITY TESTING - ĐỐI SÁNH HÌNH 2a & 2b BÀI BÁO)
+--------------------------------------------------------------------------------
+Kịch bản (a): Cả 10 khối dữ liệu đều hợp lệ (All Valid Data Scenario)
+Blok   | Vận đơn  | Mã băm (SHA-256)                             | Bài báo  | Merkle Proof
+------------------------------------------------------------------------------------
+1      | VD001    | dd40de0f3d8689972ae80a0889de6c3d35a2549277.. | Valid    | Valid
+2      | VD002    | ad60161574d155a58a5cc78171622d6fbd0fa57313.. | Valid    | Valid
+3      | VD003    | d360bc37c6da12572557247fdaf7eb988742df8386.. | Valid    | Valid
+4      | VD004    | 08c03c147326151de44e7d33d02ddeaddf4f6bb306.. | Valid    | Valid
+5      | VD005    | 837314a7f701f85106f324c532d4d2b6512c7e3bf3.. | Valid    | Valid
+6      | VD006    | ffe246c5c3a1b364cb686b2acae83a7518bd6c910e.. | Valid    | Valid
+7      | VD007    | b7f8e6b5025bb0a281acf53b0e4a67f91f35642562.. | Valid    | Valid
+8      | VD008    | 5acddf0ffc53c5ce211909fbe1e04d7bff6f0abf65.. | Valid    | Valid
+9      | VD009    | 738060964e5c6ef513247aa576de0f1bf57c6e0334.. | Valid    | Valid
+10     | VD010    | 1ab80bf60d6f9103612695c7dffe53f5386b43d2c8.. | Valid    | Valid
+
+Kịch bản (b): Sửa dữ liệu tại Khối số 6 (Altered Data Block Scenario)
+Blok   | Vận đơn  | Mã băm sau khi sửa khối 6                    | Chuỗi(Báo) | Định vị(Đồ án)
+----------------------------------------------------------------------------------------
+1      | VD001    | dd40de0f3d8689972ae80a0889de6c3d35a2549277.. | Valid      | Valid
+2      | VD002    | ad60161574d155a58a5cc78171622d6fbd0fa57313.. | Valid      | Valid
+3      | VD003    | d360bc37c6da12572557247fdaf7eb988742df8386.. | Valid      | Valid
+4      | VD004    | 08c03c147326151de44e7d33d02ddeaddf4f6bb306.. | Valid      | Valid
+5      | VD005    | 837314a7f701f85106f324c532d4d2b6512c7e3bf3.. | Valid      | Valid
+6      | VD006    | 80fcb62f146ed0cfd709cda614f1c090dc0bb49544.. | Invalid    | INVALID (Gốc bị sửa)
+7      | VD007    | ba744e389249d71caaf11ec86bd4710eaa72ee9458.. | Invalid    | Valid
+8      | VD008    | 2296c7fee0e352f61c0b33d46616f3098866dc952d.. | Invalid    | Valid
+9      | VD009    | b314a77e6c4aeafa630f3af20ce750dd8a5f5b6010.. | Invalid    | Valid
+10     | VD010    | 88be73a4d50b7865cd1cbeb45f60b858a55d62aca0.. | Invalid    | Valid
+
+=> Nhận xét 5.1:
+   - Giống Hình 2(b) bài báo: Khi sửa khối số 6, chuỗi băm tuần tự bị đứt gãy làm
+     khối 6 và toàn bộ các khối phụ thuộc phía sau (khối 6 -> 10) chuyển sang 'Invalid'.
+   - Điểm cải tiến của đồ án: Nhờ lưu Merkle Proof độc lập cho từng bản ghi kèm
+     khóa AES ngẫu nhiên riêng, hệ thống vừa phát hiện bất thường toàn phiên, vừa
+     chỉ đích danh được chính xác Khối số 6 là vị trí gốc bị can thiệp.
+
+--------------------------------------------------------------------------------
+5.2. KIỂM TRA HIỆU QUẢ THỜI GIAN THỰC THI (ĐỐI SÁNH BẢNG 2 & HÌNH 3 BÀI BÁO)
+--------------------------------------------------------------------------------
+Số khối  | Đồ án (Mã hóa+Merkle) (ms)  | AES+RSA (Bài báo) (ms)  | Twofish+ElGamal (Bài báo) (ms)
+--------------------------------------------------------------------------------------------
+1        | 0.083                       | 0.266                   | 7.120
+2        | 0.163                       | 0.644                   | 6.725
+3        | 0.237                       | 0.981                   | 7.758
+4        | 0.318                       | 1.340                   | 11.209
+5        | 0.501                       | 1.758                   | 12.614
+6        | 0.538                       | 2.205                   | 12.721
+7        | 0.574                       | 2.671                   | 16.390
+8        | 0.646                       | 3.016                   | 15.181
+9        | 0.711                       | 3.668                   | 16.544
+10       | 0.926                       | 3.995                   | 20.309
+
+=> Nhận xét 5.2:
+   - Thời gian thực thi AES+RSA + Merkle Tree của đồ án tăng tuyến tính O(N) theo
+     số khối từ 1 đến 10 khối (tương đồng với quy luật tăng tuyến tính 0,266 -> 3,995 ms
+     của AES+RSA trong bài báo) và thấp hơn nhiều so với Twofish+ElGamal (7,120 -> 20,309 ms).
+   - Sự chênh lệch nhỏ về mili-giây tuyệt đối giữa máy thực nghiệm và bài báo đến từ:
+     (1) cấu hình phần cứng CPU chạy thử nghiệm, và (2) đồ án dùng RSA-OAEP 2048-bit +
+     AES-256-GCM chuẩn công nghiệp trong thư viện cryptography.

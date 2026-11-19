@@ -1,0 +1,2 @@
+[console_scripts]
+cod-demo = hybrid_crypto.cli:main

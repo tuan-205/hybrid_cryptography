@@ -14,14 +14,20 @@ def leaf(data):
 def parent(left, right):
     return digest(b"\x01" + left + right)
 
-# xay dung cay merkle
-def merkle(data):
+# xay dung cac tang cua cay merkle
+def merkle_levels(data):
     if not data:
         raise ValueError("Khong the tao cay Merkle rong")
     levels = [[leaf(item) for item in data]]
     while len(levels[-1]) > 1:
         level = levels[-1]
         levels.append([parent(level[i], level[i + 1] if i + 1 < len(level) else level[i]) for i in range(0, len(level), 2)])
+    return levels
+
+
+# xay dung cay merkle
+def merkle(data):
+    levels = merkle_levels(data)
     proofs = []
     for index in range(len(data)):
         pos = index

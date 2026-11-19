@@ -1,6 +1,7 @@
 """Đọc, kiểm tra và chuẩn hóa bản ghi COD."""
 import csv
 import json
+from pathlib import Path
 
 FIELDS = ("tracking_id", "cod", "shipping_fee", "shop_amount")
 
@@ -43,6 +44,18 @@ def read_csv(path):
                 row[field] = int(row[field])
             records.append(row)
     return validate(records)
+
+
+def write_csv(path, records):
+    validate(records)
+    target_path = Path(path)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    with target_path.open("w", encoding="utf-8", newline="") as target:
+        writer = csv.DictWriter(target, fieldnames=list(FIELDS))
+        writer.writeheader()
+        for record in records:
+            writer.writerow({field: record[field] for field in FIELDS})
+
 
 # gan record voi cac gia tri khac truoc khi bam
 def record_bytes(record, metadata, index):
