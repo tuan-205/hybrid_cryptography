@@ -9,7 +9,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, font, messagebox, ttk
 
-from . import crypto, helpers, integrity, session, storage
+from . import crypto, helpers, integrity, session, storage, twofish_elgamal
 from .cli import write_key
 from .records import canonical, read_csv, record_bytes, validate, write_csv
 
@@ -260,11 +260,13 @@ class FlatButton(tk.Button):
             "primary": (PALETTE["primary"], "#FFFFFF", PALETTE["primary_hover"]),
             "secondary": (PALETTE["primary_soft"], PALETTE["primary"], "#E0E7FF"),
             "ghost": ("#F1F5FB", PALETTE["text"], "#E2E8F0"),
+            "muted": ("#F1F5F9", "#475569", "#E2E8F0"),
             "success": (PALETTE["success"], "#FFFFFF", "#059669"),
-            "danger": (PALETTE["danger_soft"], PALETTE["danger_dark"], "#FEE2E2"),
+            "danger": (PALETTE["danger"], "#FFFFFF", "#DC2626"),
         }
         bg, fg, hover = styles.get(variant, styles["primary"])
-        self._bg, self._hover = bg, hover
+        self._bg, self._fg, self._hover = bg, fg, hover
+        self._disabled = False
         super().__init__(
             parent,
             text=text,
@@ -273,6 +275,7 @@ class FlatButton(tk.Button):
             fg=fg,
             activebackground=hover,
             activeforeground=fg,
+            disabledforeground="#94A3B8",
             relief="flat",
             bd=0,
             highlightthickness=0,
@@ -282,8 +285,15 @@ class FlatButton(tk.Button):
             font=font_spec or (_pick_font_family(), 9, "bold"),
             **kwargs,
         )
-        self.bind("<Enter>", lambda _e: self.configure(bg=self._hover))
-        self.bind("<Leave>", lambda _e: self.configure(bg=self._bg))
+        self.bind("<Enter>", lambda _e: None if self._disabled else self.configure(bg=self._hover))
+        self.bind("<Leave>", lambda _e: None if self._disabled else self.configure(bg=self._bg))
+
+    def set_disabled(self, disabled):
+        self._disabled = bool(disabled)
+        if self._disabled:
+            self.configure(state="disabled", bg="#E2E8F0", fg="#94A3B8", cursor="arrow")
+        else:
+            self.configure(state="normal", bg=self._bg, fg=self._fg, cursor="hand2")
 
 
 class Card(tk.Canvas):
@@ -483,6 +493,7 @@ class KpiCard(Card):
 
     def __init__(self, parent, font_family, icon, icon_bg, icon_fg, title, value="0", subtext="—", sub_color=None):
         super().__init__(parent, padx=14, pady=12, radius=14)
+        self.font_family = font_family
         top = tk.Frame(self.body, bg=PALETTE["surface"])
         top.pack(fill="x")
 
@@ -499,7 +510,10 @@ class KpiCard(Card):
         self.sub_lbl.pack(fill="x")
 
     def set_data(self, value, subtext, sub_color=None):
-        self.val_lbl.configure(text=value)
+        text = str(value)
+        n = len(text)
+        size = 15 if n <= 7 else (13 if n <= 11 else (12 if n <= 14 else 10))
+        self.val_lbl.configure(text=text, font=(self.font_family, size, "bold"))
         self.sub_lbl.configure(text=subtext, fg=sub_color or PALETTE["text_muted"])
 
 
@@ -563,7 +577,7 @@ class MerkleTreeCanvas(tk.Canvas):
     """Sơ đồ cây Merkle vẽ theo chiều ngang (Lá bên trái -> Merkle Root bên phải), hỗ trợ cuộn và kéo."""
 
     def __init__(self, parent, font_family, on_select_leaf=None):
-        super().__init__(parent, width=320, height=260, bg="#FAFCFF", highlightthickness=0, bd=0, cursor="hand2")
+        super().__init__(parent, width=320, height=240, bg="#FAFCFF", highlightthickness=0, bd=0, cursor="")
         self.font_family = font_family
         self.on_select_leaf = on_select_leaf
         self._tree = None
@@ -572,11 +586,19 @@ class MerkleTreeCanvas(tk.Canvas):
         self._press_pos = None
         self._dragged = False
         self.bind("<Configure>", lambda _e: self.redraw())
+        self.bind("<Motion>", self._on_motion)
+        self.bind("<Leave>", lambda _e: self.configure(cursor=""))
         self.bind("<ButtonPress-1>", self._on_press)
         self.bind("<B1-Motion>", self._on_drag)
         self.bind("<ButtonRelease-1>", self._on_release)
         self.bind("<MouseWheel>", self._on_wheel)
         self.bind("<Shift-MouseWheel>", self._on_shift_wheel)
+
+    def _on_motion(self, event):
+        cx = self.canvasx(event.x)
+        cy = self.canvasy(event.y)
+        over_leaf = any(x1 <= cx <= x2 and y1 <= cy <= y2 for _idx, (x1, y1, x2, y2) in self._leaf_boxes)
+        self.configure(cursor="hand2" if over_leaf else "")
 
     def set_tree(self, tree_data, selected_leaf=0):
         self._tree = tree_data
@@ -653,7 +675,7 @@ class MerkleTreeCanvas(tk.Canvas):
                 sibling_nodes.add((lvl_idx, sib))
                 pos //= 2
 
-        node_w = 136
+        node_w = 144
         node_h = 38
         pad_x = 28
         pad_y = 20
@@ -667,13 +689,16 @@ class MerkleTreeCanvas(tk.Canvas):
             col_step = min_col_step
         total_w = max(view_w, 2 * pad_x + node_w + max(0, num_levels - 1) * col_step)
 
-        row_step = max(min_row_step, int((view_h - 2 * pad_y) / max(leaf_count, 1)))
-        total_h = max(view_h, 2 * pad_y + leaf_count * row_step)
-        self.configure(scrollregion=(0, 0, total_w, total_h))
+        has_odd_leaf = leaf_count > 1 and leaf_count % 2 == 1
+        leaf_slots = leaf_count + (1 if has_odd_leaf else 0)
+        row_step = max(min_row_step, int((view_h - 2 * pad_y) / max(leaf_slots, 1)))
+        total_h = max(view_h, 2 * pad_y + leaf_slots * row_step)
 
         # Tính tọa độ từng nút: Lá ở cột trái (lvl 0), Merkle Root ở cột phải (lvl cuối)
+        # Nếu tầng có số nút lẻ (> 1 nút), nút cuối được nhân đôi sang một nút bóng nét đứt
         coords = {}
-        start_y = (total_h - leaf_count * row_step) / 2.0 + row_step / 2.0
+        ghost_coords = {}
+        start_y = (total_h - leaf_slots * row_step) / 2.0 + row_step / 2.0
         for i in range(leaf_count):
             coords[(0, i)] = (pad_x + node_w // 2, int(start_y + i * row_step))
 
@@ -682,9 +707,19 @@ class MerkleTreeCanvas(tk.Canvas):
             prev_len = len(levels[lvl_idx - 1])
             for node_idx in range(len(levels[lvl_idx])):
                 c1 = node_idx * 2
-                c2 = min(c1 + 1, prev_len - 1)
-                y = (coords[(lvl_idx - 1, c1)][1] + coords[(lvl_idx - 1, c2)][1]) // 2
+                c2 = c1 + 1
+                if c2 < prev_len:
+                    y = (coords[(lvl_idx - 1, c1)][1] + coords[(lvl_idx - 1, c2)][1]) // 2
+                else:
+                    cx1, cy1 = coords[(lvl_idx - 1, c1)]
+                    gy = cy1 + row_step
+                    ghost_coords[(lvl_idx - 1, c1)] = (cx1, gy)
+                    y = (cy1 + gy) // 2
                 coords[(lvl_idx, node_idx)] = (x, y)
+
+        max_y = max([y for _x, y in list(coords.values()) + list(ghost_coords.values())] or [view_h // 2])
+        total_h = max(total_h, max_y + pad_y + node_h // 2)
+        self.configure(scrollregion=(0, 0, total_w, total_h))
 
         # Vẽ nhánh nối cong mượt từ cạnh phải nút con -> cạnh trái nút cha
         for lvl_idx in range(num_levels - 1):
@@ -698,6 +733,15 @@ class MerkleTreeCanvas(tk.Canvas):
                 )
                 width = 2.2 if (lvl_idx, i) in path_nodes or (lvl_idx, i) in sibling_nodes else 1.2
                 self.create_line(sx, y1, mid_x, y1, mid_x, y2, ex, y2, fill=color, width=width, smooth=True)
+
+            if (lvl_idx, len(levels[lvl_idx]) - 1) in ghost_coords:
+                gi = len(levels[lvl_idx]) - 1
+                gx, gy = ghost_coords[(lvl_idx, gi)]
+                px, py = coords[(lvl_idx + 1, gi // 2)]
+                sx, ex = gx + node_w // 2, px - node_w // 2
+                mid_x = (sx + ex) // 2
+                gcol = PALETTE["warning"] if (lvl_idx, gi) in sibling_nodes else "#94A3B8"
+                self.create_line(sx, gy, mid_x, gy, mid_x, py, ex, py, fill=gcol, width=1.6, dash=(4, 3), smooth=True)
 
         # Vẽ các nút bo góc
         for lvl_idx, lvl in enumerate(levels):
@@ -719,6 +763,18 @@ class MerkleTreeCanvas(tk.Canvas):
                 self.create_text(x, y + 8, text=digest_hex[:11] + "…", fill=fg, font=("Consolas", 8))
                 if lvl_idx == 0:
                     self._leaf_boxes.append((i, (x1, y1, x2, y2)))
+
+                if (lvl_idx, i) in ghost_coords:
+                    gx, gy = ghost_coords[(lvl_idx, i)]
+                    gx1, gy1, gx2, gy2 = gx - node_w // 2, gy - node_h // 2, gx + node_w // 2, gy + node_h // 2
+                    is_sib = (lvl_idx, i) in sibling_nodes
+                    gfill = PALETTE["warning_soft"] if is_sib else "#F8FAFC"
+                    gout = PALETTE["warning"] if is_sib else "#94A3B8"
+                    gfg = PALETTE["warning_dark"] if is_sib else PALETTE["text_muted"]
+                    _draw_rounded_rect(self, gx1, gy1, gx2, gy2, r=10, fill=gfill, outline=gout, width=1.4, dash=(4, 3))
+                    base_lbl = f"L{i}" if lvl_idx == 0 else f"T{lvl_idx}.{i}"
+                    self.create_text(gx, gy - 7, text=f"{base_lbl} (nhân đôi)", fill=gfg, font=(self.font_family, 8, "bold"))
+                    self.create_text(gx, gy + 8, text=digest_hex[:11] + "…", fill=gfg, font=("Consolas", 8))
 
 
 class EfficiencyChartCanvas(tk.Canvas):
@@ -743,16 +799,16 @@ class EfficiencyChartCanvas(tk.Canvas):
         if not self._rows:
             self.create_text(
                 w // 2, h // 2,
-                text="Chưa có dữ liệu đo thời gian thực thi.",
-                fill=PALETTE["text_muted"], font=(self.font_family, 9),
+                text="Chưa có dữ liệu đo thời gian thực thi.\nHãy chốt hoặc nạp các file phiên (.JSON) rồi bấm 'Đo & Cập nhật biểu đồ'.",
+                fill=PALETTE["text_muted"], font=(self.font_family, 9), justify="center",
             )
             return
 
-        # Chú giải (Legend) căn đều ở trên cùng, bỏ chữ (Báo) và (Đồ án)
+        # Chú giải (Legend) cho 3 đường đo thực tế trên từng phiên
         series = (
             ("project_ms", "#10B981", "AES+RSA + Merkle"),
-            ("paper_aes_rsa_ms", "#3B82F6", "AES+RSA"),
-            ("paper_twofish_elgamal_ms", "#F97316", "Twofish+ElGamal"),
+            ("aes_rsa_ms", "#3B82F6", "AES+RSA"),
+            ("twofish_elgamal_ms", "#F97316", "Twofish+ElGamal"),
         )
         slot_w = (w - 32) / len(series)
         for idx, (_key, color, label) in enumerate(series):
@@ -764,11 +820,13 @@ class EfficiencyChartCanvas(tk.Canvas):
         plot_w = max(120, w - pad_l - pad_r)
         plot_h = max(80, h - pad_t - pad_b)
 
-        max_y = max(
-            max(r["project_ms"], r["paper_aes_rsa_ms"], r["paper_twofish_elgamal_ms"])
+        all_vals = [
+            r[key]
             for r in self._rows
-        )
-        max_y = max(25.0, math.ceil(max_y / 5.0) * 5.0)
+            for key, _color, _label in series
+            if r.get(key) is not None
+        ]
+        max_y = max(5.0, math.ceil(max(all_vals) / 5.0) * 5.0) if all_vals else 5.0
 
         for step in range(6):
             val = max_y * (step / 5.0)
@@ -788,7 +846,7 @@ class EfficiencyChartCanvas(tk.Canvas):
             self.create_text(x, pad_t + plot_h + 13, text=f"v{r['block_count']}", fill=PALETTE["text_muted"], font=(self.font_family, 8))
 
         for key, color, _label in series:
-            pts = [_pt(i, r[key]) for i, r in enumerate(self._rows)]
+            pts = [_pt(i, r[key]) for i, r in enumerate(self._rows) if r.get(key) is not None]
             for i in range(len(pts) - 1):
                 self.create_line(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], fill=color, width=2.2)
             for x, y in pts:
@@ -815,31 +873,32 @@ class App(tk.Tk):
         self.status = tk.StringVar(value="Chọn thư mục khóa và dữ liệu CSV để bắt đầu.")
         self.info = tk.StringVar(value="Chưa mở phiên nào.")
 
-        # Biến cho khung Sửa bản sao (Sửa / Thêm / Xóa dòng -> Lưu version mới)
-        self.copy_tid = tk.StringVar(value="VD003")
+        # Biến cho khung Chỉnh sửa dòng (Sửa / Thêm / Xóa dòng -> Chốt phiên)
+        self.copy_tid = tk.StringVar(value="")
         self.copy_cod = tk.StringVar(value="300000")
 
         self.search_query = tk.StringVar()
         self.status_filter = tk.StringVar(value="all")
-        self.selected_row_var = tk.StringVar(value="Chọn dòng để sửa/xóa hoặc nhập thông tin để thêm dòng mới.")
-        self.new_tid = tk.StringVar()
-        self.new_cod = tk.StringVar()
-        self.new_fee = tk.StringVar()
+        self.edit_mode = tk.StringVar(value="edit")
+        self.selected_row_var = tk.StringVar(value="Chọn dòng trong bảng để sửa hoặc xóa.")
 
         self.package = self.opened = self.edited = None
         self.previous_package = self.previous_opened = None
         self.csv_preview_rows = []
 
-        # Lưu chuỗi các version đã tạo / đã mở: {version_int: {"package": pkg, "opened": opened, "elapsed_ms": ms}}
+        # Lưu chuỗi các version đã tạo / đã mở: {version_int: {"package": pkg, "opened": opened, "elapsed_ms": ms, "benchmarks": dict}}
         self.version_history = {}
         self._last_folder = None
         self._tampered_version = None
+        self._tampered_records = None
+        self._elgamal_private, self._elgamal_public = twofish_elgamal.generate_keypair()
 
         self.sidebar_collapsed = False
         self._active_page = "dashboard"
         self._pages = {}
         self._nav_items = {}
         self._filter_buttons = {}
+        self._edit_mode_buttons = {}
         self._ui_ready = False
 
         self.build()
@@ -1002,7 +1061,11 @@ class App(tk.Tk):
         if self.opened:
             meta = self.opened["metadata"]
             big = f"{summary['total_count']} vận đơn"
-            sub = f"{meta['session_id']} · v{meta['version']} ({len(self.version_history)} ver)"
+            latest_ver = max(self.version_history.keys()) if self.version_history else meta["version"]
+            if meta["version"] < latest_ver:
+                sub = f"{meta['session_id']} · v{meta['version']}/v{latest_ver} (cũ)"
+            else:
+                sub = f"{meta['session_id']} · v{meta['version']} ({len(self.version_history)} ver)"
             pct = summary["valid_pct"]
             foot = f"{pct}% hợp lệ"
             bar_color = "#34D399" if summary["invalid_count"] == 0 else "#F87171"
@@ -1040,13 +1103,21 @@ class App(tk.Tk):
         right_actions = tk.Frame(bar, bg=PALETTE["surface"])
         right_actions.pack(side="right")
 
+        self.pill_wrap = tk.Frame(right_actions, bg=PALETTE["surface"])
+        self.pill_wrap.pack(side="left", padx=(0, 8))
+
         self.session_pill = tk.Label(
-            right_actions, text="Chưa mở phiên", bg=PALETTE["primary_soft"], fg=PALETTE["primary"],
+            self.pill_wrap, text="Chưa mở phiên", bg=PALETTE["primary_soft"], fg=PALETTE["primary"],
             font=(self.font_family, 9, "bold"), padx=12, pady=6,
         )
-        self.session_pill.pack(side="left", padx=(0, 8))
+        self.session_pill.pack(side="left")
 
-        FlatButton(right_actions, "+ Chốt & lưu", command=self.guard(self.seal_csv), variant="primary", padx=14, pady=6).pack(side="left", padx=(0, 6))
+        self.latest_ver_btn = FlatButton(
+            self.pill_wrap, "Về bản mới nhất", command=self.guard(self.go_to_latest_version),
+            variant="secondary", padx=10, pady=5,
+        )
+
+        FlatButton(right_actions, "Chốt phiên", command=self.guard(self.commit_session), variant="primary", padx=14, pady=6).pack(side="left", padx=(0, 6))
         FlatButton(right_actions, "Mở phiên", command=self.guard(self.open_package), variant="ghost", padx=14, pady=6).pack(side="left", padx=(0, 6))
         FlatButton(right_actions, "Trợ giúp", command=self.help, variant="secondary", padx=12, pady=6).pack(side="left")
 
@@ -1079,52 +1150,61 @@ class App(tk.Tk):
         self.kpi_cod.grid(row=0, column=1, sticky="nsew", padx=(0, 10))
         self.kpi_fee = KpiCard(kpi_grid, self.font_family, "%", PALETTE["warning_soft"], PALETTE["warning"], "Phí vận chuyển", "0 đ", "0% COD")
         self.kpi_fee.grid(row=0, column=2, sticky="nsew", padx=(0, 10))
-        self.kpi_shop = KpiCard(kpi_grid, self.font_family, "✓", PALETTE["pink_soft"], PALETTE["pink"], "Shop thực nhận", "0 đ", "Chưa đối chiếu")
+        self.kpi_shop = KpiCard(kpi_grid, self.font_family, "✓", PALETTE["pink_soft"], PALETTE["pink"], "Shop thực nhận", "0 đ", "0% COD")
         self.kpi_shop.grid(row=0, column=3, sticky="nsew")
 
-        # Hàng 2: Bảng vận đơn (trái) + Sửa/Thêm/Xóa bản sao & Thiết lập nhanh (phải)
+        # Hàng 2: Cột trái (Bảng vận đơn + Chỉnh sửa dòng bên dưới) | Cột phải (Kết quả xác thực + Thiết lập nhanh)
         main_grid = tk.Frame(page, bg=PALETTE["bg"])
         main_grid.grid(row=1, column=0, sticky="nsew")
-        main_grid.columnconfigure(0, weight=12, uniform="main")
-        main_grid.columnconfigure(1, weight=8, uniform="main")
+        main_grid.columnconfigure(0, weight=13, uniform="main")
+        main_grid.columnconfigure(1, weight=7, uniform="main")
         main_grid.rowconfigure(0, weight=1)
 
-        # Cột trái: Bảng đối soát trong thẻ bo góc
-        table_card = Card(main_grid, padx=18, pady=16, radius=14)
-        table_card.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        left_stack = tk.Frame(main_grid, bg=PALETTE["bg"])
+        left_stack.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        left_stack.columnconfigure(0, weight=1)
+        left_stack.rowconfigure(0, weight=1)
+        left_stack.rowconfigure(1, weight=0)
+
+        # Thẻ bảng đối soát
+        table_card = Card(left_stack, padx=16, pady=12, radius=14)
+        table_card.grid(row=0, column=0, sticky="nsew", pady=(0, 10))
         table_card.body.columnconfigure(0, weight=1)
-        table_card.body.rowconfigure(2, weight=1)
+        table_card.body.rowconfigure(1, weight=1)
 
         hdr = tk.Frame(table_card.body, bg=PALETTE["surface"])
-        hdr.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        hdr.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         title_col = tk.Frame(hdr, bg=PALETTE["surface"])
         title_col.pack(side="left")
         tk.Label(title_col, text="Danh sách vận đơn đối soát", bg=PALETTE["surface"], fg=PALETTE["text"], font=(self.font_family, 11, "bold")).pack(anchor="w")
         tk.Label(title_col, textvariable=self.info, bg=PALETTE["surface"], fg=PALETTE["text_muted"], font=(self.font_family, 9)).pack(anchor="w")
 
-        filter_bar = tk.Frame(hdr, bg=PALETTE["surface"])
-        filter_bar.pack(side="right")
-        for fid, flabel in (("all", "Tất cả"), ("valid", "Khớp"), ("invalid", "Không khớp")):
+        tools_right = tk.Frame(hdr, bg=PALETTE["surface"])
+        tools_right.pack(side="right")
+
+        filter_bar = tk.Frame(tools_right, bg=PALETTE["surface"])
+        filter_bar.pack(side="left")
+        for fid, flabel in (("all", "Tất cả"), ("valid", "Đúng"), ("invalid", "Lệch")):
             b = tk.Button(
                 filter_bar, text=flabel, relief="flat", bd=0, highlightthickness=0, cursor="hand2",
-                padx=12, pady=5, font=(self.font_family, 9, "bold"),
+                padx=10, pady=5, font=(self.font_family, 9, "bold"),
                 command=lambda k=fid: self._set_status_filter(k),
             )
             b.pack(side="left", padx=2)
             self._filter_buttons[fid] = b
 
-        subbar = tk.Frame(table_card.body, bg=PALETTE["surface"])
-        subbar.grid(row=1, column=0, sticky="ew", pady=(0, 10))
-        FlatButton(subbar, "Dùng CSV mẫu", command=self.use_sample, variant="secondary", padx=13, pady=6).pack(side="left", padx=(0, 6))
-        FlatButton(subbar, "Đối chiếu phiên trước", command=self.guard(self.check_previous), variant="ghost", padx=13, pady=6).pack(side="left", padx=(0, 6))
-        FlatButton(subbar, "Xuất CSV", command=self.guard(self.export_decrypted_csv), variant="ghost", padx=13, pady=6).pack(side="left", padx=(0, 6))
-        FlatButton(subbar, "Chi tiết", command=self.details, variant="ghost", padx=13, pady=6).pack(side="right")
+        tk.Frame(tools_right, bg=PALETTE["border"], width=1, height=22).pack(side="left", padx=8)
+
+        tbl_actions = tk.Frame(tools_right, bg=PALETTE["surface"])
+        tbl_actions.pack(side="left")
+        FlatButton(tbl_actions, "Lưu CSV", command=self.guard(self.export_decrypted_csv), variant="ghost", padx=11, pady=5).pack(side="left", padx=(0, 5))
+        FlatButton(tbl_actions, "Chi tiết", command=self.details, variant="secondary", padx=11, pady=5).pack(side="left")
 
         tbl_box = RoundedBox(
             table_card.body, bg_fill="#FFFFFF", outer_bg=PALETTE["surface"],
             border_color=PALETTE["border"], radius=12, padx=6, pady=6,
         )
-        tbl_box.grid(row=2, column=0, sticky="nsew")
+        tbl_box.grid(row=1, column=0, sticky="nsew")
         tbl_box.body.columnconfigure(0, weight=1)
         tbl_box.body.rowconfigure(0, weight=1)
 
@@ -1133,9 +1213,9 @@ class App(tk.Tk):
         for col, title, width, anchor in (
             ("tracking", "Vận đơn", 105, "w"), ("cod", "COD (đ)", 115, "e"),
             ("fee", "Phí ship (đ)", 105, "e"), ("amount", "Shop nhận (đ)", 120, "e"),
-            ("result", "Xác thực", 110, "center"),
+            ("result", "Số liệu", 100, "center"),
         ):
-            self.table.heading(col, text=title)
+            self.table.heading(col, text=title, anchor=anchor)
             self.table.column(col, width=width, minwidth=80, anchor=anchor, stretch=True)
 
         self.table.tag_configure("valid", foreground=PALETTE["success_dark"], background="#FFFFFF")
@@ -1143,6 +1223,7 @@ class App(tk.Tk):
         self.table.tag_configure("invalid", foreground=PALETTE["danger_dark"], background="#FFF5F5")
         self.table.grid(row=0, column=0, sticky="nsew")
         self.table.bind("<<TreeviewSelect>>", self._on_table_select)
+        self.table.bind("<Double-1>", self._on_table_double_click)
 
         ybar = SlimScrollbar(tbl_box.body, command=self.table.yview, bg="#FFFFFF")
         ybar.grid(row=0, column=1, sticky="ns", padx=(4, 0))
@@ -1151,23 +1232,90 @@ class App(tk.Tk):
 
         status_box = RoundedBox(
             table_card.body, bg_fill=PALETTE["surface_alt"], outer_bg=PALETTE["surface"],
-            border_color=PALETTE["border"], radius=10, padx=12, pady=8,
+            border_color=PALETTE["border"], radius=10, padx=10, pady=6,
         )
-        status_box.grid(row=3, column=0, sticky="ew", pady=(10, 0))
+        status_box.grid(row=2, column=0, sticky="ew", pady=(8, 0))
         tk.Label(status_box.body, textvariable=self.status, bg=PALETTE["surface_alt"], fg="#1E40AF", font=(self.font_family, 9), anchor="w").pack(fill="x")
 
-        # Cột phải: Xác thực bảo mật & Sửa bản sao (Sửa / Thêm / Xóa dòng -> Lưu version mới)
+        # Thẻ Chỉnh sửa dòng nằm ngay dưới bảng
+        edit_card = Card(left_stack, padx=16, pady=10, radius=14)
+        edit_card.grid(row=1, column=0, sticky="ew")
+
+        edit_hdr = tk.Frame(edit_card.body, bg=PALETTE["surface"])
+        edit_hdr.pack(fill="x", pady=(0, 4))
+        tk.Label(edit_hdr, text="Chỉnh sửa dòng", bg=PALETTE["surface"], fg=PALETTE["text"], font=(self.font_family, 10, "bold")).pack(side="left")
+        tk.Label(edit_hdr, textvariable=self.selected_row_var, bg=PALETTE["surface"], fg=PALETTE["primary"], font=(self.font_family, 9, "bold")).pack(side="left", padx=(12, 0))
+        mode_bar = tk.Frame(edit_hdr, bg=PALETTE["surface"])
+        mode_bar.pack(side="right")
+        for mid, mlabel in (("edit", "Sửa dòng"), ("add", "+ Thêm mới")):
+            mb = tk.Button(
+                mode_bar, text=mlabel, relief="flat", bd=0, highlightthickness=0, cursor="hand2",
+                padx=10, pady=3, font=(self.font_family, 8, "bold"),
+                command=lambda m=mid: self._set_edit_mode(m),
+            )
+            mb.pack(side="left", padx=2)
+            self._edit_mode_buttons[mid] = mb
+
+        self.edit_inputs_row = tk.Frame(edit_card.body, bg=PALETTE["surface"])
+        self.edit_inputs_row.pack(fill="x", pady=(2, 8))
+        self.edit_inputs_row.columnconfigure(0, weight=0)
+        self.edit_inputs_row.columnconfigure(1, weight=1)
+        self.edit_inputs_row.columnconfigure(2, weight=1)
+        self.edit_inputs_row.columnconfigure(3, weight=1)
+        self.edit_inputs_row.columnconfigure(4, weight=0)
+
+        self.tid_field_frame = tk.Frame(self.edit_inputs_row, bg=PALETTE["surface"])
+        self.tid_field_frame.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        tk.Label(self.tid_field_frame, text="Mã vận đơn", bg=PALETTE["surface"], fg=PALETTE["text_muted"], font=(self.font_family, 8)).pack(anchor="w")
+        ttk.Entry(self.tid_field_frame, textvariable=self.copy_tid, width=12).pack(fill="x", pady=(2, 0))
+
+        self.cod_field_frame = tk.Frame(self.edit_inputs_row, bg=PALETTE["surface"])
+        self.cod_field_frame.grid(row=0, column=1, sticky="ew", padx=(0, 8))
+        tk.Label(self.cod_field_frame, text="COD (đ)", bg=PALETTE["surface"], fg=PALETTE["text_muted"], font=(self.font_family, 8)).pack(anchor="w")
+        ttk.Entry(self.cod_field_frame, textvariable=self.copy_cod).pack(fill="x", pady=(2, 0))
+
+        f1 = tk.Frame(self.edit_inputs_row, bg=PALETTE["surface"])
+        f1.grid(row=0, column=2, sticky="ew", padx=(0, 8))
+        tk.Label(f1, text="Phí ship (đ)", bg=PALETTE["surface"], fg=PALETTE["text_muted"], font=(self.font_family, 8)).pack(anchor="w")
+        ttk.Entry(f1, textvariable=self.fee).pack(fill="x", pady=(2, 0))
+
+        f2 = tk.Frame(self.edit_inputs_row, bg=PALETTE["surface"])
+        f2.grid(row=0, column=3, sticky="ew", padx=(0, 8))
+        tk.Label(f2, text="Shop nhận (đ)", bg=PALETTE["surface"], fg=PALETTE["text_muted"], font=(self.font_family, 8)).pack(anchor="w")
+        ttk.Entry(f2, textvariable=self.amount).pack(fill="x", pady=(2, 0))
+
+        FlatButton(
+            self.edit_inputs_row, "Tự tính", command=self.guard(self.auto_calc_amount),
+            variant="secondary", padx=12, pady=6,
+        ).grid(row=0, column=4, sticky="s")
+
+        self.edit_btns_wrap = tk.Frame(edit_card.body, bg=PALETTE["surface"])
+        self.edit_btns_wrap.pack(fill="x")
+
+        self.edit_mode_btns_frame = tk.Frame(self.edit_btns_wrap, bg=PALETTE["surface"])
+        FlatButton(self.edit_mode_btns_frame, "Kiểm tra sửa", command=self.guard(self.tamper), variant="primary", padx=12, pady=5).pack(side="left", padx=(0, 6))
+        FlatButton(self.edit_mode_btns_frame, "Xóa dòng", command=self.guard(self.remove_copy_row), variant="danger", padx=12, pady=5).pack(side="left")
+        FlatButton(self.edit_mode_btns_frame, "Khôi phục gốc", command=self.guard(self.reset_tamper), variant="muted", padx=12, pady=5).pack(side="right")
+
+        self.add_mode_btns_frame = tk.Frame(self.edit_btns_wrap, bg=PALETTE["surface"])
+        FlatButton(self.add_mode_btns_frame, "+ Thêm vào bảng", command=self.guard(self.add_copy_row), variant="primary", padx=12, pady=5).pack(side="left", padx=(0, 6))
+        FlatButton(self.add_mode_btns_frame, "Về sửa dòng", command=lambda: self._set_edit_mode("edit"), variant="muted", padx=11, pady=5).pack(side="left")
+        FlatButton(self.add_mode_btns_frame, "Khôi phục gốc", command=self.guard(self.reset_tamper), variant="muted", padx=12, pady=5).pack(side="right")
+
+        self._set_edit_mode("edit")
+
+        # Cột phải: Kết quả xác thực + Thiết lập nhanh (checklist có hành động)
         right_stack = tk.Frame(main_grid, bg=PALETTE["bg"])
         right_stack.grid(row=0, column=1, sticky="nsew")
         right_stack.columnconfigure(0, weight=1)
+        right_stack.rowconfigure(0, weight=0)
         right_stack.rowconfigure(1, weight=1)
 
-        check_card = Card(right_stack, padx=16, pady=14, radius=14)
-        check_card.grid(row=0, column=0, sticky="ew", pady=(0, 12))
-        tk.Label(check_card.body, text="Xác thực bảo mật & Sửa bản sao", bg=PALETTE["surface"], fg=PALETTE["text"], font=(self.font_family, 10, "bold")).pack(anchor="w", pady=(0, 6))
+        verify_card = Card(right_stack, padx=16, pady=12, radius=14)
+        verify_card.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        tk.Label(verify_card.body, text="Kết quả xác thực", bg=PALETTE["surface"], fg=PALETTE["text"], font=(self.font_family, 10, "bold")).pack(anchor="w", pady=(0, 6))
 
-        # Lưới 2x2 gọn cho 4 lớp bảo mật
-        chk_grid = tk.Frame(check_card.body, bg=PALETTE["surface"])
+        chk_grid = tk.Frame(verify_card.body, bg=PALETTE["surface"])
         chk_grid.pack(fill="x")
         chk_grid.columnconfigure(0, weight=1, uniform="ck")
         chk_grid.columnconfigure(1, weight=1, uniform="ck")
@@ -1182,7 +1330,7 @@ class App(tk.Tk):
             r, c = divmod(idx, 2)
             rbox = RoundedBox(
                 chk_grid, bg_fill=PALETTE["surface_alt"], outer_bg=PALETTE["surface"],
-                radius=9, padx=8, pady=5,
+                radius=9, padx=8, pady=6,
             )
             rbox.grid(row=r, column=c, sticky="ew", padx=(0 if c == 0 else 4, 4 if c == 0 else 0), pady=2)
             dot = tk.Label(rbox.body, text="●", bg=PALETTE["surface_alt"], fg="#94A3B8", font=(self.font_family, 8))
@@ -1192,62 +1340,9 @@ class App(tk.Tk):
             pill.pack(side="right")
             self.checklist_widgets[key_id] = (dot, pill)
 
-        tk.Frame(check_card.body, bg=PALETTE["border"], height=1).pack(fill="x", pady=(10, 8))
-        tk.Label(check_card.body, textvariable=self.selected_row_var, bg=PALETTE["surface"], fg=PALETTE["primary"], font=(self.font_family, 9, "bold"), anchor="w").pack(fill="x", pady=(0, 6))
-
-        # Hàng nhập 1: Mã vận đơn + COD (đ) (dùng khi thêm dòng mới hoặc sửa dòng)
-        row_top_in = tk.Frame(check_card.body, bg=PALETTE["surface"])
-        row_top_in.pack(fill="x", pady=(0, 6))
-        row_top_in.columnconfigure(0, weight=1)
-        row_top_in.columnconfigure(1, weight=1)
-
-        ft = tk.Frame(row_top_in, bg=PALETTE["surface"])
-        ft.grid(row=0, column=0, sticky="ew", padx=(0, 6))
-        tk.Label(ft, text="Mã vận đơn (khi thêm)", bg=PALETTE["surface"], fg=PALETTE["text_muted"], font=(self.font_family, 8)).pack(anchor="w")
-        ttk.Entry(ft, textvariable=self.copy_tid).pack(fill="x", pady=(2, 0))
-
-        fc = tk.Frame(row_top_in, bg=PALETTE["surface"])
-        fc.grid(row=0, column=1, sticky="ew")
-        tk.Label(fc, text="COD (đ)", bg=PALETTE["surface"], fg=PALETTE["text_muted"], font=(self.font_family, 8)).pack(anchor="w")
-        ttk.Entry(fc, textvariable=self.copy_cod).pack(fill="x", pady=(2, 0))
-
-        # Hàng nhập 2: Phí mới (đ) + Shop nhận (đ) + Tự tính
-        inputs_row = tk.Frame(check_card.body, bg=PALETTE["surface"])
-        inputs_row.pack(fill="x", pady=(0, 10))
-        inputs_row.columnconfigure(0, weight=1)
-        inputs_row.columnconfigure(1, weight=1)
-
-        f1 = tk.Frame(inputs_row, bg=PALETTE["surface"])
-        f1.grid(row=0, column=0, sticky="ew", padx=(0, 6))
-        tk.Label(f1, text="Phí ship (đ)", bg=PALETTE["surface"], fg=PALETTE["text_muted"], font=(self.font_family, 8)).pack(anchor="w")
-        ttk.Entry(f1, textvariable=self.fee).pack(fill="x", pady=(2, 0))
-
-        f2 = tk.Frame(inputs_row, bg=PALETTE["surface"])
-        f2.grid(row=0, column=1, sticky="ew", padx=(0, 6))
-        tk.Label(f2, text="Shop nhận (đ)", bg=PALETTE["surface"], fg=PALETTE["text_muted"], font=(self.font_family, 8)).pack(anchor="w")
-        ttk.Entry(f2, textvariable=self.amount).pack(fill="x", pady=(2, 0))
-
-        FlatButton(
-            inputs_row, "Tự tính", command=self.guard(self.auto_calc_amount),
-            variant="secondary", padx=12, pady=6,
-        ).grid(row=0, column=2, sticky="s")
-
-        # Hàng nút 1: Sửa dòng chọn | + Thêm dòng | Xóa dòng
-        edit_btns = tk.Frame(check_card.body, bg=PALETTE["surface"])
-        edit_btns.pack(fill="x", pady=(0, 6))
-        FlatButton(edit_btns, "Kiểm tra sửa", command=self.guard(self.tamper), variant="primary", padx=11, pady=6).pack(side="left", padx=(0, 6))
-        FlatButton(edit_btns, "+ Thêm dòng", command=self.guard(self.add_copy_row), variant="secondary", padx=11, pady=6).pack(side="left", padx=(0, 6))
-        FlatButton(edit_btns, "Xóa dòng", command=self.guard(self.remove_copy_row), variant="danger", padx=11, pady=6).pack(side="left")
-
-        # Hàng nút 2: Khôi phục | Lưu thành version mới
-        ver_btns = tk.Frame(check_card.body, bg=PALETTE["surface"])
-        ver_btns.pack(fill="x")
-        FlatButton(ver_btns, "Khôi phục gốc", command=self.guard(self.reset_tamper), variant="ghost", padx=12, pady=6).pack(side="left")
-        FlatButton(ver_btns, "Lưu version mới (v+)", command=self.guard(self.new_version), variant="success", padx=14, pady=6).pack(side="right")
-
-        quick_card = Card(right_stack, padx=16, pady=14, radius=14)
+        quick_card = Card(right_stack, padx=16, pady=12, radius=14)
         quick_card.grid(row=1, column=0, sticky="nsew")
-        tk.Label(quick_card.body, text="Thiết lập nhanh", bg=PALETTE["surface"], fg=PALETTE["text"], font=(self.font_family, 10, "bold")).pack(anchor="w", pady=(0, 8))
+        tk.Label(quick_card.body, text="Thiết lập nhanh", bg=PALETTE["surface"], fg=PALETTE["text"], font=(self.font_family, 10, "bold")).pack(anchor="w", pady=(0, 6))
         self.quick_setup_frame = tk.Frame(quick_card.body, bg=PALETTE["surface"])
         self.quick_setup_frame.pack(fill="both", expand=True)
 
@@ -1264,24 +1359,31 @@ class App(tk.Tk):
 
         kcard = Card(page, padx=18, pady=16, radius=14)
         kcard.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
-        tk.Label(kcard.body, text="Quản lý bộ khóa RSA-2048", bg=PALETTE["surface"], fg=PALETTE["text"], font=(self.font_family, 12, "bold")).pack(anchor="w")
+        tk.Label(kcard.body, text="Quản lý bộ khóa", bg=PALETTE["surface"], fg=PALETTE["text"], font=(self.font_family, 12, "bold")).pack(anchor="w")
         tk.Label(kcard.body, text="Chọn thư mục chứa khóa hoặc tạo mới 2 cặp khóa Issuer & Shop.", bg=PALETTE["surface"], fg=PALETTE["text_muted"], font=(self.font_family, 9)).pack(anchor="w", pady=(2, 12))
 
         krow = tk.Frame(kcard.body, bg=PALETTE["surface"])
-        krow.pack(fill="x", pady=(0, 10))
+        krow.pack(fill="x", pady=(0, 6))
         ttk.Entry(krow, textvariable=self.key_dir).pack(side="left", fill="x", expand=True, padx=(0, 8))
         FlatButton(krow, "Chọn…", command=self.choose_keys, variant="ghost", padx=14, pady=6).pack(side="left", padx=(0, 6))
-        FlatButton(krow, "Tạo khóa", command=self.guard(self.create_keys), variant="primary", padx=14, pady=6).pack(side="left")
+        self.create_keys_btn = FlatButton(krow, "Tạo khóa", command=self.guard(self.create_keys), variant="primary", padx=14, pady=6)
+        self.create_keys_btn.pack(side="left")
+
+        self.key_guard_var = tk.StringVar(value="")
+        tk.Label(
+            kcard.body, textvariable=self.key_guard_var, bg=PALETTE["surface"],
+            fg=PALETTE["warning_dark"], font=(self.font_family, 8), anchor="w", wraplength=440, justify="left",
+        ).pack(fill="x", pady=(0, 8))
 
         self.key_status_box = tk.Frame(kcard.body, bg=PALETTE["surface"])
-        self.key_status_box.pack(fill="x", pady=(4, 12))
+        self.key_status_box.pack(fill="x", pady=(0, 10))
 
         fp_box = RoundedBox(
             kcard.body, bg_fill=PALETTE["surface_alt"], outer_bg=PALETTE["surface"],
             border_color=PALETTE["border"], radius=12, padx=12, pady=10,
         )
-        fp_box.pack(fill="x", pady=(4, 10))
-        tk.Label(fp_box.body, text="Vân tay khóa công khai (SHA-256)", bg=PALETTE["surface_alt"], fg=PALETTE["text"], font=(self.font_family, 9, "bold")).pack(anchor="w", pady=(0, 6))
+        fp_box.pack(fill="x", pady=(0, 10))
+        tk.Label(fp_box.body, text="Khóa công khai (SHA-256)", bg=PALETTE["surface_alt"], fg=PALETTE["text"], font=(self.font_family, 9, "bold")).pack(anchor="w", pady=(0, 6))
 
         self.issuer_fp_var = tk.StringVar(value="Chưa có issuer_public.pem")
         self.shop_fp_var = tk.StringVar(value="Chưa có shop_public.pem")
@@ -1290,7 +1392,22 @@ class App(tk.Tk):
             r.pack(fill="x", pady=3)
             tk.Label(r, text=title, width=8, anchor="w", bg=PALETTE["surface_alt"], fg=PALETTE["text_muted"], font=(self.font_family, 9)).pack(side="left")
             tk.Label(r, textvariable=var, bg=PALETTE["surface_alt"], fg=PALETTE["text"], font=("Consolas", 9)).pack(side="left", fill="x", expand=True)
-            FlatButton(r, "Sao chép", command=lambda v=var: self._copy_text(v.get(), "vân tay khóa"), variant="secondary", padx=10, pady=4).pack(side="right")
+            FlatButton(r, "Sao chép", command=lambda v=var: self._copy_text(v.get(), "vân tay khóa SHA-256"), variant="secondary", padx=10, pady=4).pack(side="right")
+
+        guide_box = RoundedBox(
+            kcard.body, bg_fill=PALETTE["surface_alt"], outer_bg=PALETTE["surface"],
+            border_color=PALETTE["border"], radius=12, padx=12, pady=10,
+        )
+        guide_box.pack(fill="both", expand=True)
+        self.key_pair_status_var = tk.StringVar(value="Chưa kiểm tra cặp khóa RSA-2048.")
+        tk.Label(guide_box.body, text="Kiểm tra & An toàn khóa RSA-2048", bg=PALETTE["surface_alt"], fg=PALETTE["text"], font=(self.font_family, 9, "bold")).pack(anchor="w")
+        tk.Label(guide_box.body, textvariable=self.key_pair_status_var, bg=PALETTE["surface_alt"], fg=PALETTE["primary"], font=(self.font_family, 9, "bold"), anchor="w").pack(fill="x", pady=(4, 6))
+        tk.Label(
+            guide_box.body,
+            text="• issuer_private.pem ký số metadata (RSA-PSS); shop_private.pem giải mã dữ liệu COD.\n"
+                 "• Không chia sẻ hoặc ghi đè khóa riêng — tạo khóa mới chỉ thực hiện ở thư mục trống.",
+            bg=PALETTE["surface_alt"], fg=PALETTE["text_muted"], font=(self.font_family, 8), justify="left", wraplength=440,
+        ).pack(anchor="w")
 
         dcard = Card(page, padx=18, pady=16, radius=14)
         dcard.grid(row=0, column=1, sticky="nsew")
@@ -1312,7 +1429,10 @@ class App(tk.Tk):
         ttk.Entry(id_row, textvariable=self.session_id, width=13).pack(side="left", padx=(0, 14))
         tk.Label(id_row, text="Mã shop:", bg=PALETTE["surface"], fg=PALETTE["text_muted"], font=(self.font_family, 9)).pack(side="left", padx=(0, 6))
         ttk.Entry(id_row, textvariable=self.shop_id, width=13).pack(side="left")
-        FlatButton(id_row, "Chốt & lưu", command=self.guard(self.seal_csv), variant="primary", padx=14, pady=6).pack(side="right")
+        tk.Label(
+            id_row, text="Bấm 'Chốt phiên' ở thanh trên để ký & mã hóa",
+            bg=PALETTE["surface"], fg=PALETTE["text_muted"], font=(self.font_family, 8),
+        ).pack(side="right")
 
         prev_box = RoundedBox(
             dcard.body, bg_fill="#FFFFFF", outer_bg=PALETTE["surface"],
@@ -1324,7 +1444,7 @@ class App(tk.Tk):
 
         self.csv_table = ttk.Treeview(prev_box.body, columns=("tracking", "cod", "fee", "amount"), show="headings", selectmode="browse", style="Modern.Treeview")
         for col, title, anchor in (("tracking", "Vận đơn", "w"), ("cod", "COD (đ)", "e"), ("fee", "Phí (đ)", "e"), ("amount", "Shop nhận (đ)", "e")):
-            self.csv_table.heading(col, text=title)
+            self.csv_table.heading(col, text=title, anchor=anchor)
             self.csv_table.column(col, width=105, anchor=anchor, stretch=True)
         self.csv_table.grid(row=0, column=0, sticky="nsew")
 
@@ -1333,26 +1453,10 @@ class App(tk.Tk):
         self.csv_table.configure(yscrollcommand=sb.set)
         self._bind_mousewheel(self.csv_table)
 
-        add_box = RoundedBox(
-            dcard.body, bg_fill=PALETTE["surface_alt"], outer_bg=PALETTE["surface"],
-            border_color=PALETTE["border"], radius=12, padx=12, pady=10,
+        self.csv_empty_lbl = tk.Label(
+            prev_box.body, text="", bg="#FFFFFF", fg=PALETTE["text_muted"],
+            font=(self.font_family, 9), justify="center", wraplength=360,
         )
-        add_box.grid(row=5, column=0, sticky="ew", pady=(10, 0))
-
-        inputs_bar = tk.Frame(add_box.body, bg=PALETTE["surface_alt"])
-        inputs_bar.pack(fill="x", pady=(0, 8))
-        for col, (lbl, var) in enumerate((("Mã vận đơn", self.new_tid), ("COD (đ)", self.new_cod), ("Phí ship (đ)", self.new_fee))):
-            inputs_bar.columnconfigure(col, weight=1)
-            f = tk.Frame(inputs_bar, bg=PALETTE["surface_alt"])
-            f.grid(row=0, column=col, sticky="ew", padx=(0, 8 if col < 2 else 0))
-            tk.Label(f, text=lbl, bg=PALETTE["surface_alt"], fg=PALETTE["text_muted"], font=(self.font_family, 8)).pack(anchor="w")
-            ttk.Entry(f, textvariable=var).pack(fill="x", pady=(2, 0))
-
-        btns_bar = tk.Frame(add_box.body, bg=PALETTE["surface_alt"])
-        btns_bar.pack(fill="x")
-        FlatButton(btns_bar, "+ Thêm dòng", command=self.guard(self.add_csv_draft_row), variant="secondary", padx=14, pady=6).pack(side="left", padx=(0, 6))
-        FlatButton(btns_bar, "Xóa dòng chọn", command=self.guard(self.remove_csv_draft_row), variant="danger", padx=14, pady=6).pack(side="left", padx=(0, 6))
-        FlatButton(btns_bar, "Lưu CSV mới", command=self.guard(self.save_csv_draft), variant="success", padx=14, pady=6).pack(side="right")
 
         return page
 
@@ -1413,22 +1517,31 @@ class App(tk.Tk):
     def _build_merkle_page(self, parent):
         page = tk.Frame(parent, bg=PALETTE["bg"])
         page.columnconfigure(0, weight=1)
-        page.rowconfigure(0, weight=3)
-        page.rowconfigure(1, weight=2)
+        page.rowconfigure(0, weight=5)
+        page.rowconfigure(1, weight=5)
 
         top = Card(page, padx=16, pady=12, radius=14)
-        top.grid(row=0, column=0, sticky="nsew", pady=(0, 12))
+        top.grid(row=0, column=0, sticky="nsew", pady=(0, 10))
         top.body.columnconfigure(0, weight=1)
         top.body.rowconfigure(1, weight=1)
 
         hdr = tk.Frame(top.body, bg=PALETTE["surface"])
         hdr.grid(row=0, column=0, sticky="ew", pady=(0, 6))
-        tk.Label(hdr, text="Cây Merkle SHA-256 (bấm lá xem Proof · cuộn hoặc kéo để xem cây sâu)", bg=PALETTE["surface"], fg=PALETTE["text"], font=(self.font_family, 11, "bold")).pack(side="left")
+        htitle = tk.Frame(hdr, bg=PALETTE["surface"])
+        htitle.pack(side="left")
+        tk.Label(htitle, text="Cây Merkle SHA-256", bg=PALETTE["surface"], fg=PALETTE["text"], font=(self.font_family, 11, "bold")).pack(anchor="w")
+        tk.Label(
+            htitle,
+            text="Nhấp vào nút lá bên trái (L0, L1, …) để xem Merkle Proof; kéo chuột hoặc cuộn để di chuyển.",
+            bg=PALETTE["surface"], fg=PALETTE["text_muted"], font=(self.font_family, 8),
+        ).pack(anchor="w")
+
         legend = tk.Frame(hdr, bg=PALETTE["surface"])
         legend.pack(side="right")
         for txt, bg, fg in (("Lá chọn", PALETTE["primary"], "#FFFFFF"),
                             ("Đường lên Root", PALETTE["success_soft"], PALETTE["success_dark"]),
-                            ("Nút Proof", PALETTE["warning_soft"], PALETTE["warning_dark"])):
+                            ("Nút Proof", PALETTE["warning_soft"], PALETTE["warning_dark"]),
+                            ("Nút nhân đôi (lẻ)", "#F1F5F9", PALETTE["text_muted"])):
             tk.Label(legend, text=txt, bg=bg, fg=fg, font=(self.font_family, 8, "bold"), padx=8, pady=3).pack(side="left", padx=2)
 
         tree_box = RoundedBox(
@@ -1450,8 +1563,13 @@ class App(tk.Tk):
 
         self.merkle_detail_var = tk.StringVar(value="Chưa mở phiên nào.")
         detail_box = RoundedBox(top.body, bg_fill=PALETTE["surface_alt"], outer_bg=PALETTE["surface"], radius=9, padx=10, pady=6)
-        detail_box.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        detail_box.grid(row=2, column=0, sticky="ew", pady=(6, 0))
         tk.Label(detail_box.body, textvariable=self.merkle_detail_var, bg=PALETTE["surface_alt"], fg=PALETTE["text"], font=("Consolas", 9), anchor="w").pack(fill="x")
+        tk.Label(
+            detail_box.body,
+            text="Chú thích: [L:…] = nút anh em bên trái · [R:…] = nút anh em bên phải",
+            bg=PALETTE["surface_alt"], fg=PALETTE["text_muted"], font=(self.font_family, 8), anchor="w",
+        ).pack(fill="x", pady=(2, 0))
 
         bottom = Card(page, padx=16, pady=12, radius=14)
         bottom.grid(row=1, column=0, sticky="nsew")
@@ -1465,22 +1583,111 @@ class App(tk.Tk):
         FlatButton(bhdr, "Chép Root", command=self.guard(self.copy_merkle_root), variant="secondary", padx=12, pady=5).pack(side="right", padx=(6, 0))
         FlatButton(bhdr, "Đối chiếu phiên trước", command=self.guard(self.check_previous), variant="primary", padx=12, pady=5).pack(side="right")
 
-        self.chain_info_var = tk.StringVar(value="Chưa có thông tin chuỗi phiên bản.")
         chain_box = RoundedBox(bottom.body, bg_fill=PALETTE["surface_alt"], outer_bg=PALETTE["surface"], radius=9, padx=10, pady=6)
         chain_box.grid(row=1, column=0, sticky="ew", pady=(0, 6))
-        tk.Label(chain_box.body, textvariable=self.chain_info_var, bg=PALETTE["surface_alt"], fg=PALETTE["text"], font=("Consolas", 9), anchor="w").pack(fill="x")
+        chain_box.body.columnconfigure(1, weight=1)
 
-        diff_box = RoundedBox(bottom.body, bg_fill="#FFFFFF", outer_bg=PALETTE["surface"], border_color=PALETTE["border"], radius=10, padx=10, pady=8)
-        diff_box.grid(row=2, column=0, sticky="nsew")
+        self.prev_hash_var = tk.StringVar(value="Không có")
+        self.sess_hash_var = tk.StringVar(value="—")
+
+        tk.Label(chain_box.body, text="Hash phiên trước:", bg=PALETTE["surface_alt"], fg=PALETTE["text_muted"], font=(self.font_family, 8, "bold"), anchor="w").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=1)
+        tk.Label(chain_box.body, textvariable=self.prev_hash_var, bg=PALETTE["surface_alt"], fg=PALETTE["text"], font=("Consolas", 9), anchor="w").grid(row=0, column=1, sticky="w", pady=1)
+        self.prev_chain_badge = tk.Label(chain_box.body, text="Chờ mở phiên", bg="#E2E8F0", fg=PALETTE["text_muted"], font=(self.font_family, 8, "bold"), padx=8, pady=1)
+        self.prev_chain_badge.grid(row=0, column=2, padx=(8, 6), pady=1)
+        self.copy_prev_hash_btn = FlatButton(chain_box.body, "Sao chép", command=self.guard(self.copy_prev_hash), variant="secondary", padx=9, pady=2)
+        self.copy_prev_hash_btn.grid(row=0, column=3, pady=1)
+
+        tk.Label(chain_box.body, text="Hash phiên này:", bg=PALETTE["surface_alt"], fg=PALETTE["text_muted"], font=(self.font_family, 8, "bold"), anchor="w").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=1)
+        tk.Label(chain_box.body, textvariable=self.sess_hash_var, bg=PALETTE["surface_alt"], fg=PALETTE["text"], font=("Consolas", 9), anchor="w").grid(row=1, column=1, sticky="w", pady=1)
+        self.sess_meta_badge = tk.Label(chain_box.body, text="—", bg=PALETTE["primary_soft"], fg=PALETTE["primary"], font=(self.font_family, 8, "bold"), padx=8, pady=1)
+        self.sess_meta_badge.grid(row=1, column=2, padx=(8, 6), pady=1)
+        self.copy_sess_hash_btn = FlatButton(chain_box.body, "Sao chép", command=self.guard(self.copy_session_hash), variant="secondary", padx=9, pady=2)
+        self.copy_sess_hash_btn.grid(row=1, column=3, pady=1)
+
+        split = tk.Frame(bottom.body, bg=PALETTE["surface"])
+        split.grid(row=2, column=0, sticky="nsew")
+        split.columnconfigure(0, weight=4, uniform="md")
+        split.columnconfigure(1, weight=8, uniform="md")
+        split.rowconfigure(0, weight=1)
+
+        # Cột trái: Danh sách các phiên bản
+        ver_box = RoundedBox(split, bg_fill="#FFFFFF", outer_bg=PALETTE["surface"], border_color=PALETTE["border"], radius=10, padx=6, pady=6)
+        ver_box.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        ver_box.body.columnconfigure(0, weight=1)
+        ver_box.body.rowconfigure(0, weight=1)
+
+        self.merkle_ver_table = ttk.Treeview(
+            ver_box.body, columns=("version", "orders", "link"),
+            show="headings", selectmode="browse", style="Modern.Treeview",
+        )
+        for col, title, w, anc in (
+            ("version", "Phiên bản", 72, "center"),
+            ("orders", "Số đơn", 62, "center"),
+            ("link", "Liên kết", 104, "center"),
+        ):
+            self.merkle_ver_table.heading(col, text=title, anchor=anc)
+            self.merkle_ver_table.column(col, width=w, minwidth=54, anchor=anc, stretch=True)
+        self.merkle_ver_table.tag_configure("ok", foreground=PALETTE["success_dark"], background="#FFFFFF")
+        self.merkle_ver_table.tag_configure("cur", foreground=PALETTE["primary"], background="#EEF2FF")
+        self.merkle_ver_table.tag_configure("warn", foreground=PALETTE["warning_dark"], background="#FFFBEB")
+        self.merkle_ver_table.grid(row=0, column=0, sticky="nsew")
+        self.merkle_ver_table.bind("<<TreeviewSelect>>", self._on_merkle_ver_select)
+
+        vsb = SlimScrollbar(ver_box.body, command=self.merkle_ver_table.yview, bg="#FFFFFF")
+        vsb.grid(row=0, column=1, sticky="ns", padx=(4, 0))
+        self.merkle_ver_table.configure(yscrollcommand=vsb.set)
+        self._bind_mousewheel(self.merkle_ver_table)
+
+        # Cột phải: Chọn 2 phiên bản + Bảng Diff
+        diff_panel = tk.Frame(split, bg=PALETTE["surface"])
+        diff_panel.grid(row=0, column=1, sticky="nsew")
+        diff_panel.columnconfigure(0, weight=1)
+        diff_panel.rowconfigure(1, weight=1)
+
+        sel_bar = tk.Frame(diff_panel, bg=PALETTE["surface"])
+        sel_bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        tk.Label(sel_bar, text="So sánh:", bg=PALETTE["surface"], fg=PALETTE["text_muted"], font=(self.font_family, 9, "bold")).pack(side="left", padx=(0, 6))
+        self.diff_from_var = tk.StringVar()
+        self.diff_to_var = tk.StringVar()
+        self.diff_from_cb = ttk.Combobox(sel_bar, textvariable=self.diff_from_var, state="readonly", width=6)
+        self.diff_from_cb.pack(side="left")
+        tk.Label(sel_bar, text="→", bg=PALETTE["surface"], fg=PALETTE["text_muted"], font=(self.font_family, 9, "bold")).pack(side="left", padx=6)
+        self.diff_to_cb = ttk.Combobox(sel_bar, textvariable=self.diff_to_var, state="readonly", width=6)
+        self.diff_to_cb.pack(side="left")
+        self.diff_from_cb.bind("<<ComboboxSelected>>", lambda _e: self._render_selected_diff())
+        self.diff_to_cb.bind("<<ComboboxSelected>>", lambda _e: self._render_selected_diff())
+
+        self.diff_summary_var = tk.StringVar(value="Chưa có dữ liệu so sánh.")
+        tk.Label(sel_bar, textvariable=self.diff_summary_var, bg=PALETTE["surface"], fg=PALETTE["text_muted"], font=(self.font_family, 8)).pack(side="right")
+
+        diff_box = RoundedBox(diff_panel, bg_fill="#FFFFFF", outer_bg=PALETTE["surface"], border_color=PALETTE["border"], radius=10, padx=6, pady=6)
+        diff_box.grid(row=1, column=0, sticky="nsew")
         diff_box.body.columnconfigure(0, weight=1)
         diff_box.body.rowconfigure(0, weight=1)
 
-        self.diff_text = tk.Text(
-            diff_box.body, bg="#FFFFFF", fg=PALETTE["text"], font=("Consolas", 9),
-            relief="flat", bd=0, height=5, state="disabled",
+        self.diff_table = ttk.Treeview(
+            diff_box.body, columns=("tracking", "field", "old", "new", "delta"),
+            show="headings", selectmode="browse", style="Modern.Treeview",
         )
-        self.diff_text.grid(row=0, column=0, sticky="nsew")
-        self._bind_mousewheel(self.diff_text)
+        for col, title, w, anc in (
+            ("tracking", "Vận đơn", 88, "w"),
+            ("field", "Trường", 102, "w"),
+            ("old", "Cũ", 102, "e"),
+            ("new", "Mới", 102, "e"),
+            ("delta", "Chênh lệch", 108, "e"),
+        ):
+            self.diff_table.heading(col, text=title, anchor=anc)
+            self.diff_table.column(col, width=w, minwidth=60, anchor=anc, stretch=True)
+        self.diff_table.tag_configure("changed", background="#FEF9C3", foreground="#854D0E")
+        self.diff_table.tag_configure("added", background="#ECFDF5", foreground="#065F46")
+        self.diff_table.tag_configure("removed", background="#FEF2F2", foreground="#991B1B")
+        self.diff_table.tag_configure("empty", background="#FFFFFF", foreground=PALETTE["text_muted"])
+        self.diff_table.grid(row=0, column=0, sticky="nsew")
+
+        dsb = SlimScrollbar(diff_box.body, command=self.diff_table.yview, bg="#FFFFFF")
+        dsb.grid(row=0, column=1, sticky="ns", padx=(4, 0))
+        self.diff_table.configure(yscrollcommand=dsb.set)
+        self._bind_mousewheel(self.diff_table)
         return page
 
     # ------------------------------------------------------------------
@@ -1536,7 +1743,7 @@ class App(tk.Tk):
             ("chain_hash", "Hash chuỗi", 170, "w"),
             ("verify", "Xác thực", 165, "center"),
         ):
-            self.table_51.heading(col, text=title)
+            self.table_51.heading(col, text=title, anchor=anc)
             self.table_51.column(col, width=w, minwidth=55, anchor=anc, stretch=True)
         self.table_51.tag_configure("valid", foreground=PALETTE["success_dark"], background="#FFFFFF")
         self.table_51.tag_configure("valid_alt", foreground=PALETTE["success_dark"], background="#F9FBFF")
@@ -1574,7 +1781,7 @@ class App(tk.Tk):
             bg=PALETTE["surface"], fg=PALETTE["text"], font=(self.font_family, 12, "bold"),
         ).pack(side="left")
         FlatButton(
-            rhdr, "Đo & Cập nhật biểu đồ", command=self.guard(self.refresh_efficiency_section),
+            rhdr, "Đo & Cập nhật biểu đồ", command=self.guard(self.measure_and_refresh_efficiency),
             variant="primary", padx=12, pady=5,
         ).pack(side="right")
 
@@ -1589,16 +1796,17 @@ class App(tk.Tk):
         p52_box.body.columnconfigure(0, weight=1)
         p52_box.body.rowconfigure(0, weight=1)
 
-        cols_52 = ("version", "proj_ms", "paper_aes_ms", "paper_tf_ms")
+        cols_52 = ("version", "records", "proj_ms", "aes_rsa_ms", "tf_eg_ms")
         self.table_52 = ttk.Treeview(p52_box.body, columns=cols_52, show="headings", selectmode="browse", style="Modern.Treeview")
         for col, title, w, anc in (
-            ("version", "Phiên", 65, "center"),
-            ("proj_ms", "AES+RSA+Merkle (ms)", 135, "e"),
-            ("paper_aes_ms", "AES+RSA (ms)", 115, "e"),
-            ("paper_tf_ms", "Twofish+ElGamal (ms)", 140, "e"),
+            ("version", "Phiên", 54, "center"),
+            ("records", "Số đơn", 56, "center"),
+            ("proj_ms", "AES+RSA+Merkle (ms)", 132, "e"),
+            ("aes_rsa_ms", "AES+RSA (ms)", 102, "e"),
+            ("tf_eg_ms", "Twofish+ElGamal (ms)", 138, "e"),
         ):
-            self.table_52.heading(col, text=title)
-            self.table_52.column(col, width=w, minwidth=55, anchor=anc, stretch=True)
+            self.table_52.heading(col, text=title, anchor=anc)
+            self.table_52.column(col, width=w, minwidth=50, anchor=anc, stretch=True)
         self.table_52.grid(row=0, column=0, sticky="nsew")
         sb52 = SlimScrollbar(p52_box.body, command=self.table_52.yview, bg="#FFFFFF")
         sb52.grid(row=0, column=1, sticky="ns", padx=(4, 0))
@@ -1635,6 +1843,7 @@ class App(tk.Tk):
         self.page_title_lbl.configure(text=titles.get(page_id, "Đối soát COD"))
         if page_id == "keys_data":
             self._refresh_key_inspector()
+            self._render_csv_preview()
         elif page_id == "merkle_chain":
             self._refresh_merkle_and_diff()
         elif page_id == "paper_exp":
@@ -1680,7 +1889,23 @@ class App(tk.Tk):
 
         if self.opened:
             meta = self.opened["metadata"]
-            self.session_pill.configure(text=f"{meta['session_id']} · v{meta['version']}")
+            cur_ver = meta["version"]
+            latest_ver = max(self.version_history.keys()) if self.version_history else cur_ver
+            if cur_ver < latest_ver:
+                self.session_pill.configure(
+                    text=f"{meta['session_id']} · Bản cũ (v{cur_ver}/v{latest_ver})",
+                    bg=PALETTE["warning_soft"],
+                    fg=PALETTE["warning_dark"],
+                )
+                if not self.latest_ver_btn.winfo_ismapped():
+                    self.latest_ver_btn.pack(side="left", padx=(6, 0))
+            else:
+                self.session_pill.configure(
+                    text=f"{meta['session_id']} · v{cur_ver}",
+                    bg=PALETTE["primary_soft"],
+                    fg=PALETTE["primary"],
+                )
+                self.latest_ver_btn.pack_forget()
             if summary["invalid_count"] == 0:
                 self.hero_banner.update_state(
                     "XÁC THỰC THÀNH CÔNG",
@@ -1691,12 +1916,17 @@ class App(tk.Tk):
             else:
                 self.hero_banner.update_state(
                     "CẢNH BÁO TOÀN VẸN",
-                    f"Phát hiện {summary['invalid_count']} dòng không khớp!",
+                    f"Phát hiện {summary['invalid_count']} dòng lệch!",
                     f"Phiên {meta['session_id']} v{meta['version']} · Bản sao khác với dữ liệu gốc",
                     summary["valid_pct"], "hợp lệ", mode="danger",
                 )
         else:
-            self.session_pill.configure(text="Chưa mở phiên")
+            self.session_pill.configure(
+                text="Chưa mở phiên",
+                bg=PALETTE["primary_soft"],
+                fg=PALETTE["primary"],
+            )
+            self.latest_ver_btn.pack_forget()
             self.hero_banner.update_state(
                 "TRẠNG THÁI XÁC THỰC",
                 "Sẵn sàng chốt phiên COD",
@@ -1705,19 +1935,19 @@ class App(tk.Tk):
             )
 
         if summary["total_count"] > 0:
-            sub_cnt = f"+{summary['valid_count']} hợp lệ" if summary["invalid_count"] == 0 else f"{summary['invalid_count']} không khớp"
+            sub_cnt = f"{summary['valid_count']} đúng" if summary["invalid_count"] == 0 else f"{summary['invalid_count']} lệch"
             cnt_col = PALETTE["success_dark"] if summary["invalid_count"] == 0 else PALETTE["danger_dark"]
+            avg_cod = summary["total_cod"] // summary["total_count"]
+            shop_ratio = round(summary["total_shop_amount"] * 100 / summary["total_cod"], 1) if summary["total_cod"] > 0 else 0.0
             self.kpi_count.set_data(str(summary["total_count"]), sub_cnt, cnt_col)
-            self.kpi_cod.set_data(helpers.format_vnd_compact(summary["total_cod"]), helpers.format_vnd(summary["total_cod"]), PALETTE["info"])
-            self.kpi_fee.set_data(helpers.format_vnd_compact(summary["total_fee"]), f"{summary['fee_ratio_pct']}% tổng COD", PALETTE["warning_dark"])
-            chain_txt = {"khop": "Chuỗi khớp", "khong co phien truoc": "Phiên v1", "chua doi chieu phien truoc": f"Đã nạp {len(self.version_history)} ver"}.get(self.opened["chain"], "—") if self.opened else "—"
-            chain_col = PALETTE["success_dark"] if self.opened and self.opened["chain"] in ("khop", "khong co phien truoc") else PALETTE["primary"]
-            self.kpi_shop.set_data(helpers.format_vnd_compact(summary["total_shop_amount"]), chain_txt, chain_col)
+            self.kpi_cod.set_data(helpers.format_vnd(summary["total_cod"]), f"TB {helpers.format_vnd(avg_cod)}/đơn", PALETTE["info"])
+            self.kpi_fee.set_data(helpers.format_vnd(summary["total_fee"]), f"{summary['fee_ratio_pct']}% tổng COD", PALETTE["warning_dark"])
+            self.kpi_shop.set_data(helpers.format_vnd(summary["total_shop_amount"]), f"{shop_ratio}% tổng COD", PALETTE["pink"])
         else:
             self.kpi_count.set_data("0", "Chưa có dữ liệu", PALETTE["text_muted"])
-            self.kpi_cod.set_data("0 đ", "0 đ", PALETTE["text_muted"])
+            self.kpi_cod.set_data("0 đ", "Chưa có dữ liệu", PALETTE["text_muted"])
             self.kpi_fee.set_data("0 đ", "0% COD", PALETTE["text_muted"])
-            self.kpi_shop.set_data("0 đ", "Chưa mở phiên", PALETTE["text_muted"])
+            self.kpi_shop.set_data("0 đ", "0% COD", PALETTE["text_muted"])
 
         if self.opened:
             all_decoded = all(r is not None for r in records)
@@ -1733,6 +1963,7 @@ class App(tk.Tk):
 
         self._refresh_quick_setup()
         self._refresh_key_inspector()
+        self._render_csv_preview()
         self._refresh_merkle_and_diff()
         self._refresh_paper_exp_page()
 
@@ -1756,38 +1987,95 @@ class App(tk.Tk):
             child.destroy()
 
         kinfo = helpers.inspect_key_dir(self.key_dir.get())
-        self._add_setup_pill(
-            frame,
-            "Khóa RSA: Sẵn sàng (4/4)" if kinfo["ready"] else "Chưa cấu hình thư mục khóa",
-            self.key_dir.get() or "Bấm để chọn thư mục hoặc tạo khóa RSA mới",
-            PALETTE["success_soft"] if kinfo["ready"] else PALETTE["primary_soft"],
-            PALETTE["success"] if kinfo["ready"] else PALETTE["primary"],
-            lambda: self.switch_page("keys_data"),
-        )
-        ver_cnt = len(self.version_history)
-        self._add_setup_pill(
-            frame,
-            f"Chuỗi phiên: Đã có {ver_cnt} version" if ver_cnt else "Chưa có chuỗi version",
-            "Bấm để sang 'Thực nghiệm báo' kiểm tra toàn vẹn & hiệu năng" if ver_cnt else "Tạo các version bằng nút 'Lưu version mới (v+)'",
-            PALETTE["info_soft"] if ver_cnt else PALETTE["warning_soft"],
-            PALETTE["info"] if ver_cnt else PALETTE["warning"],
-            lambda: self.switch_page("paper_exp"),
-        )
+        key_count = sum(kinfo["files"].values())
+        if kinfo["ready"]:
+            self._add_checklist_action(
+                frame, True,
+                f"Khóa RSA {key_count}/4 ✓",
+                self.key_dir.get() or "Đủ cặp khóa Issuer & Shop",
+                "Xem khóa", "muted", lambda: self.switch_page("keys_data"),
+            )
+        else:
+            self._add_checklist_action(
+                frame, False,
+                f"Khóa RSA {key_count}/4",
+                self.key_dir.get() or "Chưa chọn thư mục hoặc thiếu khóa",
+                "Cấu hình", "primary", lambda: self.switch_page("keys_data"),
+            )
 
-    def _add_setup_pill(self, parent, title, subtitle, bg, accent, on_click):
-        rbox = RoundedBox(parent, bg_fill=bg, outer_bg=PALETTE["surface"], radius=10, padx=10, pady=8, cursor="hand2")
-        rbox.pack(fill="x", pady=4)
-        bar = tk.Frame(rbox.body, bg=accent, width=4, cursor="hand2")
-        bar.pack(side="left", fill="y", padx=(0, 9))
-        inner = tk.Frame(rbox.body, bg=bg, cursor="hand2")
+        if self.edited is not None:
+            self._add_checklist_action(
+                frame, False,
+                "Bản sao có thay đổi",
+                f"Đã sửa {len(self.edited)} vận đơn · cần chốt bản mới",
+                "Chốt phiên", "primary", self.guard(self.commit_session),
+            )
+        elif self.opened is not None:
+            meta = self.opened["metadata"]
+            self._add_checklist_action(
+                frame, True,
+                f"Đã mở {meta['session_id']} · v{meta['version']} ✓",
+                f"{meta['record_count']} vận đơn đã giải mã",
+                "Mở phiên", "muted", self.guard(self.open_package),
+            )
+        elif self.csv_path.get().strip():
+            self._add_checklist_action(
+                frame, False,
+                "Chưa chốt phiên",
+                Path(self.csv_path.get()).name,
+                "Chốt phiên", "primary", self.guard(self.commit_session),
+            )
+        else:
+            self._add_checklist_action(
+                frame, False,
+                "Chưa nạp CSV / mở phiên",
+                "Nạp file CSV hoặc mở gói JSON",
+                "Nạp CSV", "primary", lambda: self.switch_page("keys_data"),
+            )
+
+        ver_cnt = len(self.version_history)
+        if ver_cnt >= 2:
+            self._add_checklist_action(
+                frame, True,
+                f"Chuỗi phiên: {ver_cnt} version ✓",
+                "Xem cây Merkle và bảng đối chiếu",
+                "So sánh", "secondary", lambda: self.switch_page("merkle_chain"),
+            )
+        elif ver_cnt == 1:
+            self._add_checklist_action(
+                frame, True,
+                "Đã có 1 version (v1) ✓",
+                "Kiểm tra toàn vẹn trên Thực nghiệm",
+                "Thực nghiệm", "muted", lambda: self.switch_page("paper_exp"),
+            )
+        else:
+            self._add_checklist_action(
+                frame, False,
+                "Chưa có chuỗi version",
+                "Nạp nhiều file .JSON để đối chiếu",
+                "Nạp JSON", "muted", self.guard(self.load_version_files),
+            )
+
+    def _add_checklist_action(self, parent, done, title, subtitle, btn_text, btn_variant, command):
+        bg = PALETTE["success_soft"] if done else PALETTE["warning_soft"]
+        badge_bg = PALETTE["success"] if done else PALETTE["warning"]
+        badge_txt = "✓" if done else "!"
+        rbox = RoundedBox(parent, bg_fill=bg, outer_bg=PALETTE["surface"], radius=10, padx=10, pady=7)
+        rbox.pack(fill="x", pady=3)
+
+        dot = tk.Label(
+            rbox.body, text=badge_txt, bg=badge_bg, fg="#FFFFFF",
+            font=(self.font_family, 8, "bold"), width=2, pady=1,
+        )
+        dot.pack(side="left", padx=(0, 8))
+
+        inner = tk.Frame(rbox.body, bg=bg)
         inner.pack(side="left", fill="both", expand=True)
-        t_lbl = tk.Label(inner, text=title, bg=bg, fg=PALETTE["text"], font=(self.font_family, 9, "bold"), anchor="w", cursor="hand2")
-        t_lbl.pack(fill="x")
-        short_sub = subtitle if len(subtitle) <= 48 else "…" + subtitle[-46:]
-        s_lbl = tk.Label(inner, text=short_sub, bg=bg, fg=PALETTE["text_muted"], font=(self.font_family, 8), anchor="w", cursor="hand2")
-        s_lbl.pack(fill="x")
-        for w in (rbox, rbox.body, bar, inner, t_lbl, s_lbl):
-            w.bind("<Button-1>", lambda _e: on_click())
+        tk.Label(inner, text=title, bg=bg, fg=PALETTE["text"], font=(self.font_family, 9, "bold"), anchor="w").pack(fill="x")
+        short_sub = subtitle if len(subtitle) <= 36 else "…" + subtitle[-34:]
+        tk.Label(inner, text=short_sub, bg=bg, fg=PALETTE["text_muted"], font=(self.font_family, 8), anchor="w").pack(fill="x")
+
+        FlatButton(rbox.body, btn_text, command=command, variant=btn_variant, padx=10, pady=4).pack(side="right", padx=(6, 0))
 
     def _set_status_filter(self, fid):
         self.status_filter.set(fid)
@@ -1805,29 +2093,84 @@ class App(tk.Tk):
         records, checks = self._current_records_and_checks()
         self.render(records, checks)
 
-    def _suggest_next_tid(self, records=None):
+    def _next_suggested_tid(self, records=None):
         if records is None:
             records, _ = self._current_records_and_checks()
         used = {r.get("tracking_id") for r in (records or []) if isinstance(r, dict)}
         num = len(used) + 1
         while f"VD{num:03d}" in used:
             num += 1
-        self.copy_tid.set(f"VD{num:03d}")
+        return f"VD{num:03d}"
+
+    def _set_edit_mode(self, mode):
+        mode = "add" if mode == "add" else "edit"
+        self.edit_mode.set(mode)
+        for mid, btn in self._edit_mode_buttons.items():
+            active = mid == mode
+            btn.configure(
+                bg=PALETTE["primary"] if active else "#F1F5FB",
+                fg="#FFFFFF" if active else PALETTE["text_muted"],
+            )
+        if mode == "edit":
+            if hasattr(self, "edit_inputs_row"):
+                self.edit_inputs_row.columnconfigure(0, weight=0)
+            if hasattr(self, "tid_field_frame"):
+                self.tid_field_frame.grid_remove()
+            if hasattr(self, "add_mode_btns_frame"):
+                self.add_mode_btns_frame.pack_forget()
+            if hasattr(self, "edit_mode_btns_frame"):
+                self.edit_mode_btns_frame.pack(fill="x")
+            sel = self.table.selection() if hasattr(self, "table") else ()
+            records, _ = self._current_records_and_checks()
+            if sel and records:
+                idx = int(sel[0])
+                if 0 <= idx < len(records) and records[idx] is not None:
+                    rec = records[idx]
+                    self.selected_row_var.set(f"Đang sửa {rec['tracking_id']} · COD {helpers.format_vnd(rec['cod'])}")
+                    self.copy_cod.set(str(rec["cod"]))
+                    self.fee.set(str(rec["shipping_fee"]))
+                    self.amount.set(str(rec["shop_amount"]))
+                    return
+            self.selected_row_var.set("Chọn dòng trong bảng để sửa hoặc xóa.")
+        else:
+            if hasattr(self, "edit_inputs_row"):
+                self.edit_inputs_row.columnconfigure(0, weight=1)
+            if hasattr(self, "tid_field_frame"):
+                self.tid_field_frame.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+            if hasattr(self, "edit_mode_btns_frame"):
+                self.edit_mode_btns_frame.pack_forget()
+            if hasattr(self, "add_mode_btns_frame"):
+                self.add_mode_btns_frame.pack(fill="x")
+            self.copy_tid.set("")
+            self.copy_cod.set("")
+            self.fee.set("")
+            self.amount.set("")
+            self.selected_row_var.set(f"Thêm dòng mới · Gợi ý mã: {self._next_suggested_tid()}")
 
     def _on_table_select(self, _event=None):
         sel = self.table.selection()
         records, _ = self._current_records_and_checks()
         if not sel or not records:
-            self.selected_row_var.set("Chọn dòng để sửa/xóa hoặc nhập thông tin để thêm dòng mới.")
+            if self.edit_mode.get() == "edit":
+                self.selected_row_var.set("Chọn dòng trong bảng để sửa hoặc xóa.")
             return
         idx = int(sel[0])
         if 0 <= idx < len(records) and records[idx] is not None:
             rec = records[idx]
-            self.selected_row_var.set(f"Đang chọn: {rec['tracking_id']} · COD {helpers.format_vnd(rec['cod'])}")
-            self._suggest_next_tid(records)
+            if self.edit_mode.get() != "edit":
+                self._set_edit_mode("edit")
+                return
+            self.selected_row_var.set(f"Đang sửa {rec['tracking_id']} · COD {helpers.format_vnd(rec['cod'])}")
             self.copy_cod.set(str(rec["cod"]))
             self.fee.set(str(rec["shipping_fee"]))
             self.amount.set(str(rec["shop_amount"]))
+
+    def _on_table_double_click(self, _event=None):
+        sel = self.table.selection()
+        if sel:
+            self.details(row_idx=int(sel[0]))
+        else:
+            self.details()
 
     # ------------------------------------------------------------------
     # CÁC CHỨC NĂNG CỐT LÕI (TƯƠNG THÍCH 100% VỚI tests/test_gui.py)
@@ -1835,25 +2178,37 @@ class App(tk.Tk):
     def help(self):
         messagebox.showinfo(
             "Hướng dẫn nhanh",
-            "1. Vào 'Khóa & CSV': chọn thư mục trống → Tạo khóa → Dùng mẫu → '+ Chốt & lưu' (tạo v1).\n"
-            "2. Ở 'Tổng quan' (khung Sửa bản sao): sửa phí/tiền nhận, hoặc '+ Thêm dòng' / 'Xóa dòng' rồi bấm 'Lưu version mới (v+)' để tạo liên tiếp các version (v2..v10).\n"
-            "3. Vào 'Thực nghiệm báo' để xem toàn bộ chuỗi version và biểu đồ thời gian thực thi.\n"
-            "4. Khi chọn một version và thử sửa ở 'Tổng quan' (bấm 'Kiểm tra sửa'), mục 'Kiểm tra toàn vẹn của các phiên' sẽ tô đỏ version gốc bị sửa và các version liên đới phía sau.",
+            "1. Vào 'Khóa & CSV': chọn thư mục trống → Tạo khóa → Dùng mẫu (hoặc Chọn CSV…) → bấm 'Chốt phiên' ở thanh trên (tạo v1).\n"
+            "2. Ở 'Tổng quan' (khung Chỉnh sửa dòng): chọn dòng để sửa hoặc chuyển '+ Thêm mới' để thêm dòng, rồi bấm 'Chốt phiên' để ký, mã hóa và tạo version mới (v2..v10). Nhấp đúp dòng để xem chi tiết.\n"
+            "3. Dùng 'Lưu CSV' ở Tổng quan để lưu dữ liệu thô ra file CSV; dùng 'Về bản mới nhất' khi đang xem bản cũ.\n"
+            "4. Vào 'Thực nghiệm báo' để xem chuỗi version và biểu đồ; nháy đúp một version rồi bấm 'Kiểm tra sửa' ở Tổng quan để xem hiệu ứng lan truyền.",
             parent=self,
         )
 
-    def details(self):
+    def details(self, row_idx=None):
         if self.opened is None:
             messagebox.showinfo("Chi tiết", "Chưa mở phiên.", parent=self)
             return
         meta = self.opened["metadata"]
-        chain = {"khop": "Khớp", "khong co phien truoc": "Phiên đầu tiên", "chua doi chieu phien truoc": "Chưa đối chiếu phiên trước"}.get(self.opened["chain"], self.opened["chain"])
+        chain = self._format_chain_status(self.opened)[0]
         sess_hash = integrity.session_hash(self.package) if self.package else "—"
+        row_block = ""
+        if row_idx is not None:
+            records, checks = self._current_records_and_checks()
+            if 0 <= row_idx < len(records) and records[row_idx] is not None:
+                rec = records[row_idx]
+                ok = checks[row_idx] if row_idx < len(checks) else False
+                row_block = (
+                    f"Vận đơn đang chọn: {rec['tracking_id']} ({'✓ Đúng' if ok else '✕ Lệch'})\n"
+                    f"COD: {helpers.format_vnd(rec['cod'])} · Phí: {helpers.format_vnd(rec['shipping_fee'])} · "
+                    f"Shop nhận: {helpers.format_vnd(rec['shop_amount'])}\n\n"
+                )
         messagebox.showinfo(
             "Chi tiết mật mã phiên",
+            f"{row_block}"
             f"Phiên: {meta['session_id']} · Shop: {meta['shop_id']} · v{meta['version']}\n"
             f"Liên kết: {chain}\n\nMerkle Root:\n{meta['merkle_root']}\n\n"
-            f"Previous Hash:\n{meta['previous_hash'] or 'None'}\n\nSession Hash:\n{sess_hash}",
+            f"Hash phiên trước:\n{meta['previous_hash'] or 'Không có'}\n\nHash phiên này:\n{sess_hash}",
             parent=self,
         )
 
@@ -1885,7 +2240,7 @@ class App(tk.Tk):
             return
         self.csv_path.set(str(path))
         self._load_csv_preview(str(path))
-        self.status.set("Đã chọn mẫu sample_cod.csv. Bấm '+ Chốt & lưu' khi đã có khóa.")
+        self.status.set("Đã chọn mẫu sample_cod.csv. Bấm 'Chốt phiên' trên thanh trên khi đã có khóa.")
         self._refresh_ui()
 
     def key(self, name, private=False):
@@ -1943,7 +2298,7 @@ class App(tk.Tk):
         self.validate_output(package)
         if self.save_package(package):
             self.show_package(package)
-            self.status.set("Đã lưu phiên v1. Có thể sửa/thêm/xóa dòng ở khung phải rồi bấm 'Lưu version mới (v+)'.")
+            self.status.set("Đã chốt phiên v1. Có thể chỉnh sửa dòng ở Tổng quan rồi bấm 'Chốt phiên' để tạo v2.")
 
     def validate_output(self, package):
         result = session.open_session(package, self.key("shop_private.pem", True), self.key("issuer_public.pem"))
@@ -1961,7 +2316,7 @@ class App(tk.Tk):
             self.show_package(pkg, prev_pkg)
             self.status.set(f"Đã mở {Path(path).name} (v{pkg['metadata']['version']}).")
 
-    def show_package(self, package, previous=None):
+    def show_package(self, package, previous=None, preserve_tamper=False):
         opened = session.open_session(package, self.key("shop_private.pem", True), self.key("issuer_public.pem"), previous)
         self.package, self.opened, self.edited = package, opened, None
         if previous is not None:
@@ -1977,8 +2332,10 @@ class App(tk.Tk):
         self.shop_id.set(meta["shop_id"])
         self.info.set(f"{meta['session_id']} · {meta['shop_id']} · Phiên bản v{meta['version']} · {meta['record_count']} vận đơn")
         self.render(opened["records"], opened["valid"])
-        if getattr(self, "_ui_ready", False):
+        if not preserve_tamper:
             self._tampered_version = None
+            self._tampered_records = None
+        if getattr(self, "_ui_ready", False):
             self._record_version_in_history(package, opened)
             children = self.table.get_children()
             if children:
@@ -1994,14 +2351,14 @@ class App(tk.Tk):
 
         for row_num, (orig_idx, record, valid) in enumerate(filtered):
             if record is None:
-                values = ("Không giải mã được", "—", "—", "—", "✕ Không khớp")
+                values = ("Không giải mã được", "—", "—", "—", "✕ Lệch")
             else:
                 values = (
                     record.get("tracking_id", "?"),
                     helpers.format_vnd(record.get("cod", "?")),
                     helpers.format_vnd(record.get("shipping_fee", "?")),
                     helpers.format_vnd(record.get("shop_amount", "?")),
-                    "✓ Khớp" if valid else "✕ Không khớp",
+                    "✓ Đúng" if valid else "✕ Lệch",
                 )
             tag = ("valid" if row_num % 2 == 0 else "valid_alt") if valid else "invalid"
             self.table.insert("", "end", iid=str(orig_idx), values=values, tags=(tag,))
@@ -2054,12 +2411,17 @@ class App(tk.Tk):
             "Phép tính tiền đúng. "
             + ("Bản sao vẫn giống phiên gốc." if matched else "Merkle Proof KHÔNG KHỚP; bản sao đã bị sửa, file gốc giữ nguyên.")
         )
+        if all(checks):
+            self._tampered_version = None
+            self._tampered_records = None
+        else:
+            self._tampered_version = self.opened["metadata"]["version"]
+            self._tampered_records = copy.deepcopy(self.edited)
         if getattr(self, "_ui_ready", False):
-            self._tampered_version = None if all(checks) else self.opened["metadata"]["version"]
             self._refresh_ui()
 
     def add_copy_row(self):
-        """Thêm một dòng vận đơn mới vào bản sao đang mở để lưu thành version tiếp theo."""
+        """Thêm một dòng vận đơn mới vào bản sao đang mở để chuẩn bị chốt phiên tiếp theo."""
         if self.opened is None or not all(self.opened["valid"]):
             raise ValueError("Hãy mở một phiên hợp lệ trước khi thêm dòng.")
         tid = self.copy_tid.get().strip()
@@ -2072,8 +2434,14 @@ class App(tk.Tk):
         cod_v, fee_v = int(cod_s), int(fee_s)
         if fee_v > cod_v:
             raise ValueError("Phí ship không được lớn hơn tiền COD.")
-        amt_v = cod_v - fee_v
-        self.amount.set(str(amt_v))
+        amt_s = self.amount.get().strip()
+        if amt_s:
+            if not amt_s.isascii() or not amt_s.isdigit():
+                raise ValueError("Shop nhận phải là số nguyên không âm.")
+            amt_v = int(amt_s)
+        else:
+            amt_v = cod_v - fee_v
+            self.amount.set(str(amt_v))
 
         base = copy.deepcopy(self.edited if self.edited is not None else self.opened["records"])
         base.append({"tracking_id": tid, "cod": cod_v, "shipping_fee": fee_v, "shop_amount": amt_v})
@@ -2083,14 +2451,19 @@ class App(tk.Tk):
         self.render(self.edited, checks)
         new_idx = len(self.edited) - 1
         if str(new_idx) in self.table.get_children():
-            self.table.selection_set(str(new_idx))
-        self._suggest_next_tid(self.edited)
+            self.table.see(str(new_idx))
+        self.copy_tid.set("")
+        self.copy_cod.set("")
+        self.fee.set("")
+        self.amount.set("")
+        self.selected_row_var.set(f"Thêm dòng mới · Gợi ý mã: {self._next_suggested_tid(self.edited)}")
         self._tampered_version = self.opened["metadata"]["version"]
-        self.status.set(f"Đã thêm {tid} vào bản sao ({len(self.edited)} đơn). Bản sao khác phiên gốc — bấm 'Lưu version mới (v+)' để chốt.")
+        self._tampered_records = copy.deepcopy(self.edited)
+        self.status.set(f"Đã thêm {tid} vào bản sao ({len(self.edited)} đơn). Bấm 'Chốt phiên' ở thanh trên để tạo version mới.")
         self._refresh_ui()
 
     def remove_copy_row(self):
-        """Xóa dòng đang chọn khỏi bản sao để lưu thành version tiếp theo."""
+        """Xóa dòng đang chọn khỏi bản sao để chuẩn bị chốt phiên tiếp theo."""
         if self.opened is None or not all(self.opened["valid"]):
             raise ValueError("Hãy mở một phiên hợp lệ trước khi xóa dòng.")
         sel = self.table.selection()
@@ -2110,8 +2483,10 @@ class App(tk.Tk):
         children = self.table.get_children()
         if children:
             self.table.selection_set(children[0])
+            self._on_table_select()
         self._tampered_version = self.opened["metadata"]["version"]
-        self.status.set(f"Đã xóa {removed['tracking_id']} khỏi bản sao (còn {len(self.edited)} đơn). Bấm 'Lưu version mới (v+)' để chốt.")
+        self._tampered_records = copy.deepcopy(self.edited)
+        self.status.set(f"Đã xóa {removed['tracking_id']} khỏi bản sao (còn {len(self.edited)} đơn). Bấm 'Chốt phiên' ở thanh trên để tạo version mới.")
         self._refresh_ui()
 
     def new_version(self):
@@ -2127,28 +2502,130 @@ class App(tk.Tk):
         if self.save_package(package):
             previous = self.package
             self.show_package(package, previous)
-            self.status.set(f"Đã lưu phiên bản v{package['metadata']['version']}. Liên kết khớp; file cũ giữ nguyên.")
+            self.status.set(f"Đã chốt phiên bản v{package['metadata']['version']}. Liên kết khớp; file cũ giữ nguyên.")
+
+    def _build_commit_plan(self):
+        if self.edited is not None and self.opened is not None and self.package is not None:
+            validate(self.edited)
+            meta = self.opened["metadata"]
+            cur_ver = meta["version"]
+            latest_ver = max(self.version_history.keys()) if self.version_history else cur_ver
+            records = self.edited
+            return {
+                "mode": "new_version",
+                "session_id": meta["session_id"],
+                "shop_id": meta["shop_id"],
+                "cur_ver": cur_ver,
+                "next_ver": cur_ver + 1,
+                "latest_ver": latest_ver,
+                "is_old_base": cur_ver < latest_ver,
+                "count": len(records),
+                "total_cod": sum(r["cod"] for r in records),
+                "source_label": f"nối từ v{cur_ver}",
+            }
+        csv_file = self.csv_path.get().strip()
+        if csv_file:
+            records = read_csv(csv_file)
+            sid = self.session_id.get().strip()
+            shid = self.shop_id.get().strip()
+            if not sid or not shid:
+                raise ValueError("Mã phiên và Mã shop không được rỗng.")
+            return {
+                "mode": "seal_csv",
+                "session_id": sid,
+                "shop_id": shid,
+                "cur_ver": None,
+                "next_ver": 1,
+                "latest_ver": 1,
+                "is_old_base": False,
+                "count": len(records),
+                "total_cod": sum(r["cod"] for r in records),
+                "source_label": f"từ CSV {Path(csv_file).name}",
+            }
+        if self.opened is not None:
+            raise ValueError("Chưa có thay đổi nào ở phiên hiện tại để tạo version mới. Hãy sửa/thêm/xóa dòng ở Tổng quan hoặc nạp CSV mới ở Khóa & CSV.")
+        raise ValueError("Hãy chọn file CSV ở mục Khóa & CSV trước khi chốt phiên.")
+
+    def commit_session(self):
+        plan = self._build_commit_plan()
+        if getattr(self, "_ui_ready", False):
+            lines = [
+                "Thao tác này sẽ ký số RSA-PSS, mã hóa AES-256-GCM và tạo file phiên mới.",
+                "",
+                f"• Phiên / Shop : {plan['session_id']} · {plan['shop_id']}",
+                f"• Phiên bản mới: v{plan['next_ver']} ({plan['source_label']})",
+                f"• Số vận đơn   : {plan['count']}",
+                f"• Tổng tiền COD: {helpers.format_vnd(plan['total_cod'])}",
+            ]
+            if plan["is_old_base"]:
+                lines.append("")
+                lines.append(
+                    f"Lưu ý: Bạn đang tạo v{plan['next_ver']} từ bản cũ v{plan['cur_ver']} "
+                    f"(chuỗi hiện đã có tới v{plan['latest_ver']})."
+                )
+            if not messagebox.askyesno("Xác nhận chốt phiên", "\n".join(lines), parent=self):
+                return
+        if plan["mode"] == "new_version":
+            self.new_version()
+        else:
+            self.seal_csv()
 
     # ------------------------------------------------------------------
     # QUẢN LÝ CHUỖI VERSION & TRANG THỰC NGHIỆM BÁO
     # ------------------------------------------------------------------
-    def _measure_single_package_ms(self, records, meta):
+    def _measure_single_package_ms(self, records, meta, repeats=5):
         """Đo thời gian thực thi (ms) của phép băm Merkle + mã hóa AES+RSA trên tập bản ghi của phiên."""
-        try:
-            shop_pub = self.key("shop_public.pem")
-        except Exception:
-            return 0.35 * max(1, len(records))
-        count = len(records)
-        aad_list = [canonical({"session_id": meta["session_id"], "shop_id": meta["shop_id"], "version": meta["version"], "index": i}) for i in range(count)]
-        repeats = 5
+        return self._measure_version_benchmarks(records, meta, repeats_aes=repeats, repeats_tf=0)["project_ms"]
+
+    def _measure_version_benchmarks(self, records, meta, repeats_aes=5, repeats_tf=3):
+        """Đo thời gian thực thi thực tế (ms) của AES+RSA+Merkle, AES+RSA và Twofish+ElGamal."""
+        valid_records = [r for r in records if isinstance(r, dict)]
+        if not valid_records:
+            raise ValueError("Phiên không có bản ghi hợp lệ để đo thời gian thực thi.")
+        shop_pub = self.key("shop_public.pem")
+        count = len(valid_records)
+        encoded_records = [canonical(r) for r in valid_records]
+        aad_list = [
+            canonical({"session_id": meta["session_id"], "shop_id": meta["shop_id"], "version": meta["version"], "index": i})
+            for i in range(count)
+        ]
+
+        repeats_aes = max(1, int(repeats_aes))
         t0 = time.perf_counter()
-        for _ in range(repeats):
-            inputs = [record_bytes(r, meta, i) for i, r in enumerate(records)]
+        for _ in range(repeats_aes):
+            inputs = [record_bytes(r, meta, i) for i, r in enumerate(valid_records)]
             root, proofs = integrity.merkle(inputs)
-            for i, r in enumerate(records):
-                crypto.encrypt(canonical(r), shop_pub, aad_list[i])
+            for i in range(count):
+                crypto.encrypt(encoded_records[i], shop_pub, aad_list[i])
                 integrity.verify_proof(inputs[i], i, count, proofs[i], root)
-        return round(((time.perf_counter() - t0) * 1000.0) / repeats, 3)
+        project_ms = round(((time.perf_counter() - t0) * 1000.0) / repeats_aes, 3)
+
+        t1 = time.perf_counter()
+        for _ in range(repeats_aes):
+            for i in range(count):
+                crypto.encrypt(encoded_records[i], shop_pub, aad_list[i])
+        aes_rsa_ms = round(((time.perf_counter() - t1) * 1000.0) / repeats_aes, 3)
+
+        twofish_elgamal_ms = None
+        if repeats_tf > 0:
+            if not getattr(self, "_elgamal_public", None):
+                self._elgamal_private, self._elgamal_public = twofish_elgamal.generate_keypair()
+            elgamal_pub = self._elgamal_public
+            repeats_tf = max(1, int(repeats_tf))
+            t2 = time.perf_counter()
+            for _ in range(repeats_tf):
+                inputs = [record_bytes(r, meta, i) for i, r in enumerate(valid_records)]
+                root, proofs = integrity.merkle(inputs)
+                for i in range(count):
+                    twofish_elgamal.encrypt(encoded_records[i], elgamal_pub, aad_list[i])
+                    integrity.verify_proof(inputs[i], i, count, proofs[i], root)
+            twofish_elgamal_ms = round(((time.perf_counter() - t2) * 1000.0) / repeats_tf, 3)
+
+        return {
+            "project_ms": project_ms,
+            "aes_rsa_ms": aes_rsa_ms,
+            "twofish_elgamal_ms": twofish_elgamal_ms,
+        }
 
     def _record_version_in_history(self, package, opened):
         meta = opened["metadata"]
@@ -2158,14 +2635,22 @@ class App(tk.Tk):
             old_meta = any_entry["opened"]["metadata"]
             if (old_meta["session_id"], old_meta["shop_id"]) != (meta["session_id"], meta["shop_id"]):
                 self.version_history.clear()
+                self._tampered_version = None
+                self._tampered_records = None
         ver = meta["version"]
-        elapsed_ms = self.version_history.get(ver, {}).get("elapsed_ms")
-        if elapsed_ms is None:
-            elapsed_ms = self._measure_single_package_ms(opened["records"], meta)
+        existing = self.version_history.get(ver, {})
+        benchmarks = existing.get("benchmarks")
+        if benchmarks is None:
+            try:
+                benchmarks = self._measure_version_benchmarks(opened["records"], meta)
+            except Exception:
+                benchmarks = None
+        elapsed_ms = benchmarks["project_ms"] if benchmarks else existing.get("elapsed_ms")
         self.version_history[ver] = {
             "package": copy.deepcopy(package),
             "opened": copy.deepcopy(opened),
             "elapsed_ms": elapsed_ms,
+            "benchmarks": benchmarks,
         }
 
     def _discover_folder_versions(self, folder, ref_package):
@@ -2223,23 +2708,68 @@ class App(tk.Tk):
     def clear_version_history(self):
         self.version_history.clear()
         self._tampered_version = None
+        self._tampered_records = None
         if self.package and self.opened:
             self._record_version_in_history(self.package, self.opened)
         self._refresh_paper_exp_page()
 
     def activate_selected_version(self):
-        """Mở version đang chọn trong bảng 'Kiểm tra toàn vẹn của các phiên' sang trang Tổng quan để thử sửa."""
+        """Mở version đang chọn trong bảng 'Kiểm tra toàn vẹn của các phiên' sang trang Tổng quan."""
         sel = self.table_51.selection()
         if not sel:
             raise ValueError("Hãy chọn một version trong danh sách.")
-        ver = int(sel[0])
+        self._activate_version(int(sel[0]))
+
+    def go_to_latest_version(self):
+        """Chuyển nhanh về phiên bản mới nhất trong chuỗi đã nạp."""
+        if not self.version_history:
+            raise ValueError("Chưa có chuỗi phiên bản nào.")
+        latest_ver = max(self.version_history.keys())
+        self._activate_version(latest_ver, custom_status=f"Đã chuyển về phiên bản mới nhất v{latest_ver}.")
+
+    def _activate_version(self, ver, custom_status=None):
         entry = self.version_history.get(ver)
         if not entry:
             raise ValueError("Không tìm thấy dữ liệu của version này.")
         prev_pkg = self.version_history.get(ver - 1, {}).get("package")
-        self.show_package(entry["package"], prev_pkg)
-        self.switch_page("dashboard")
-        self.status.set(f"Đang mở v{ver} tại Tổng quan. Hãy chọn một dòng và bấm 'Kiểm tra sửa' rồi quay lại 'Thực nghiệm báo'.")
+
+        if ver == getattr(self, "_tampered_version", None) and getattr(self, "_tampered_records", None) is not None:
+            tampered_copy = copy.deepcopy(self._tampered_records)
+            self.show_package(entry["package"], prev_pkg, preserve_tamper=True)
+            self.edited = tampered_copy
+            if hasattr(self, "status_filter"):
+                self.status_filter.set("all")
+            if hasattr(self, "search_query"):
+                self.search_query.set("")
+            checks = self._evaluate_edited_checks()
+            self.render(self.edited, checks)
+            first_bad = next((i for i, ok in enumerate(checks) if not ok), 0)
+            if not hasattr(self.table, "get_children") or str(first_bad) in self.table.get_children():
+                self.table.selection_set(str(first_bad))
+            if hasattr(self, "_on_table_select"):
+                self._on_table_select()
+            if getattr(self, "_ui_ready", False):
+                self._refresh_ui()
+            if hasattr(self, "switch_page"):
+                self.switch_page("dashboard")
+            bad_count = sum(1 for ok in checks if not ok)
+            self.status.set(
+                f"Đang mở v{ver} với bản sao đang bị sửa ({bad_count} dòng lệch). "
+                "Bấm 'Khôi phục gốc' nếu muốn hoàn tác."
+            )
+            return
+
+        self.show_package(entry["package"], prev_pkg, preserve_tamper=True)
+        if hasattr(self, "switch_page"):
+            self.switch_page("dashboard")
+        if custom_status:
+            self.status.set(custom_status)
+            return
+        tampered_v = getattr(self, "_tampered_version", None)
+        if tampered_v is not None and ver > tampered_v:
+            self.status.set(f"Đang mở v{ver} tại Tổng quan (phiên này bị ảnh hưởng liên đới do v{tampered_v} đã bị sửa).")
+        else:
+            self.status.set(f"Đang mở v{ver} tại Tổng quan. Hãy chọn một dòng và bấm 'Kiểm tra sửa' rồi quay lại 'Thực nghiệm báo'.")
 
     def _refresh_paper_exp_page(self):
         tbl51 = getattr(self, "table_51", None)
@@ -2254,6 +2784,7 @@ class App(tk.Tk):
             return
 
         tampered_v = self._tampered_version
+        tampered_recs = getattr(self, "_tampered_records", None)
         broken_from = tampered_v
 
         # Kiểm tra cả liên kết previous_hash thực tế giữa các version đã nạp
@@ -2265,8 +2796,8 @@ class App(tk.Tk):
             meta = opened["metadata"]
 
             # Nếu đây là version đang bị chỉnh sửa bản sao ở Tổng quan
-            is_active_tampered = (tampered_v is not None and ver == tampered_v and self.edited is not None)
-            active_records = self.edited if is_active_tampered else opened["records"]
+            is_active_tampered = (tampered_v is not None and ver == tampered_v and tampered_recs is not None)
+            active_records = tampered_recs if is_active_tampered else opened["records"]
 
             # Kiểm tra liên kết previous_hash với version ngay trước (nếu có trong danh sách)
             link_broken = False
@@ -2317,48 +2848,67 @@ class App(tk.Tk):
 
         self.refresh_efficiency_section()
 
-    def refresh_efficiency_section(self):
-        """Cập nhật bảng và biểu đồ Thời gian thực thi các phiên."""
+    def measure_and_refresh_efficiency(self):
+        """Đo lại thời gian thực thi thực tế của từng phiên đang có và cập nhật bảng/biểu đồ."""
+        if not self.version_history:
+            self.refresh_efficiency_section(remeasure=False)
+            raise ValueError("Chưa có phiên nào để đo. Hãy chốt phiên mới hoặc nạp các file phiên (.JSON) trước.")
+        self.refresh_efficiency_section(remeasure=True)
+        self.status.set(f"Đã đo thực tế AES+RSA và Twofish+ElGamal cho {len(self.version_history)} phiên.")
+
+    def refresh_efficiency_section(self, remeasure=False):
+        """Cập nhật bảng và biểu đồ Thời gian thực thi thực tế của từng phiên."""
         tbl52 = getattr(self, "table_52", None)
         if not tbl52:
             return
         tbl52.delete(*tbl52.get_children())
 
         versions = sorted(self.version_history.keys())
-        rows = []
-        if versions:
-            for idx, ver in enumerate(versions[:10]):
-                entry = self.version_history[ver]
-                p_idx = min(idx, len(helpers.PAPER_AES_RSA_MS) - 1)
-                # Thời gian tích lũy theo chuỗi version (từ v1 đến v_k)
-                cum_ms = sum(self.version_history[v]["elapsed_ms"] for v in versions[: idx + 1])
-                rows.append({
-                    "block_count": ver,
-                    "project_ms": round(cum_ms, 3),
-                    "paper_aes_rsa_ms": helpers.PAPER_AES_RSA_MS[p_idx],
-                    "paper_twofish_elgamal_ms": helpers.PAPER_TWOFISH_ELGAMAL_MS[p_idx],
-                })
-        else:
-            # Khi chưa tạo phiên nào, hiển thị mốc tham chiếu 1..10 phiên
-            for i in range(10):
-                rows.append({
-                    "block_count": i + 1,
-                    "project_ms": round(helpers.PAPER_AES_RSA_MS[i] * 0.85, 3),
-                    "paper_aes_rsa_ms": helpers.PAPER_AES_RSA_MS[i],
-                    "paper_twofish_elgamal_ms": helpers.PAPER_TWOFISH_ELGAMAL_MS[i],
-                })
+        if not versions:
+            if getattr(self, "eff_chart", None):
+                self.eff_chart.set_rows([])
+            return
 
-        for r in rows:
+        rows = []
+        for ver in versions:
+            entry = self.version_history[ver]
+            opened = entry["opened"]
+            meta = opened["metadata"]
+            records = opened["records"]
+            if remeasure:
+                entry["benchmarks"] = self._measure_version_benchmarks(records, meta)
+                entry["elapsed_ms"] = entry["benchmarks"]["project_ms"]
+            elif entry.get("benchmarks") is None:
+                try:
+                    entry["benchmarks"] = self._measure_version_benchmarks(records, meta)
+                    entry["elapsed_ms"] = entry["benchmarks"]["project_ms"]
+                except Exception:
+                    entry["benchmarks"] = None
+
+            b = entry.get("benchmarks") or {}
+            proj_ms = b.get("project_ms")
+            aes_ms = b.get("aes_rsa_ms")
+            tf_ms = b.get("twofish_elgamal_ms")
+
+            rows.append({
+                "block_count": ver,
+                "record_count": len(records),
+                "project_ms": proj_ms,
+                "aes_rsa_ms": aes_ms,
+                "twofish_elgamal_ms": tf_ms,
+            })
             tbl52.insert(
                 "", "end",
                 values=(
-                    f"v{r['block_count']}",
-                    f"{r['project_ms']:.3f}",
-                    f"{r['paper_aes_rsa_ms']:.3f}",
-                    f"{r['paper_twofish_elgamal_ms']:.3f}",
+                    f"v{ver}",
+                    str(len(records)),
+                    f"{proj_ms:.3f}" if proj_ms is not None else "—",
+                    f"{aes_ms:.3f}" if aes_ms is not None else "—",
+                    f"{tf_ms:.3f}" if tf_ms is not None else "—",
                 ),
             )
-        self.eff_chart.set_rows(rows)
+        if getattr(self, "eff_chart", None):
+            self.eff_chart.set_rows(rows)
 
     # ------------------------------------------------------------------
     # CÁC CHỨC NĂNG BỔ TRỢ CỐT LÕI
@@ -2388,13 +2938,17 @@ class App(tk.Tk):
             raise ValueError("Chưa có phiên nào được mở.")
         self.edited = None
         self._tampered_version = None
+        self._tampered_records = None
         self.render(self.opened["records"], self.opened["valid"])
-        children = self.table.get_children()
-        if children:
-            self.table.selection_set(children[0])
-            self._on_table_select()
+        if hasattr(self.table, "get_children"):
+            children = self.table.get_children()
+            if children:
+                self.table.selection_set(children[0])
+                if hasattr(self, "_on_table_select"):
+                    self._on_table_select()
         self.status.set("Đã khôi phục về dữ liệu phiên gốc.")
-        self._refresh_ui()
+        if getattr(self, "_ui_ready", False):
+            self._refresh_ui()
 
     def _refresh_key_inspector(self):
         box = getattr(self, "key_status_box", None)
@@ -2403,18 +2957,45 @@ class App(tk.Tk):
         for child in box.winfo_children():
             child.destroy()
         info = helpers.inspect_key_dir(self.key_dir.get())
-        for fname, desc in (
-            ("issuer_private.pem", "Khóa riêng Bên phát hành"),
-            ("issuer_public.pem", "Khóa công khai Bên phát hành"),
-            ("shop_private.pem", "Khóa riêng Shop"),
-            ("shop_public.pem", "Khóa công khai Shop"),
+        for fname, desc, is_priv in (
+            ("issuer_private.pem", "Khóa riêng Bên phát hành", True),
+            ("issuer_public.pem", "Khóa công khai Bên phát hành", False),
+            ("shop_private.pem", "Khóa riêng Shop", True),
+            ("shop_public.pem", "Khóa công khai Shop", False),
         ):
             ok = info["files"][fname]
-            rbox = RoundedBox(box, bg_fill=PALETTE["surface_alt"], outer_bg=PALETTE["surface"], radius=9, padx=10, pady=6)
+            row_bg = PALETTE["warning_soft"] if (ok and is_priv) else PALETTE["surface_alt"]
+            rbox = RoundedBox(box, bg_fill=row_bg, outer_bg=PALETTE["surface"], radius=9, padx=10, pady=6)
             rbox.pack(fill="x", pady=2)
-            tk.Label(rbox.body, text="✓" if ok else "✕", bg=PALETTE["surface_alt"], fg=PALETTE["success"] if ok else PALETTE["danger"], font=(self.font_family, 9, "bold")).pack(side="left", padx=(0, 8))
-            tk.Label(rbox.body, text=f"{fname} ({desc})", bg=PALETTE["surface_alt"], fg=PALETTE["text"], font=(self.font_family, 9)).pack(side="left")
-            tk.Label(rbox.body, text="Có sẵn" if ok else "Thiếu", bg=PALETTE["success_soft"] if ok else PALETTE["danger_soft"], fg=PALETTE["success_dark"] if ok else PALETTE["danger_dark"], font=(self.font_family, 8, "bold"), padx=8, pady=2).pack(side="right")
+            tk.Label(rbox.body, text="✓" if ok else "✕", bg=row_bg, fg=PALETTE["success"] if ok else PALETTE["danger"], font=(self.font_family, 9, "bold")).pack(side="left", padx=(0, 8))
+            tk.Label(rbox.body, text=f"{fname} ({desc})", bg=row_bg, fg=PALETTE["text"], font=(self.font_family, 9)).pack(side="left")
+            if ok and is_priv:
+                badge_txt, badge_bg, badge_fg = "🔒 Bí mật · Không chia sẻ", "#FEF3C7", PALETTE["warning_dark"]
+            elif ok:
+                badge_txt, badge_bg, badge_fg = "Công khai · Có sẵn", PALETTE["success_soft"], PALETTE["success_dark"]
+            else:
+                badge_txt, badge_bg, badge_fg = "Thiếu", PALETTE["danger_soft"], PALETTE["danger_dark"]
+            tk.Label(rbox.body, text=badge_txt, bg=badge_bg, fg=badge_fg, font=(self.font_family, 8, "bold"), padx=8, pady=2).pack(side="right")
+
+        has_any_key = any(info["files"].values())
+        if hasattr(self, "create_keys_btn"):
+            self.create_keys_btn.set_disabled(has_any_key)
+        if hasattr(self, "key_guard_var"):
+            if has_any_key:
+                self.key_guard_var.set("Thư mục đã có khóa — nút 'Tạo khóa' đã khóa để tránh ghi đè khóa riêng cũ. Chọn thư mục trống nếu muốn tạo mới.")
+            else:
+                self.key_guard_var.set("")
+        if hasattr(self, "key_pair_status_var"):
+            if info["ready"]:
+                self.key_pair_status_var.set("Cặp khóa Issuer: ✓ Khớp · Cặp khóa Shop: ✓ Khớp")
+            elif info["error"]:
+                self.key_pair_status_var.set(f"Lỗi kiểm tra khóa: {info['error']}")
+            elif has_any_key:
+                iss = "✓ Khớp" if info["issuer_pair_ok"] else "✕ Thiếu/lệch"
+                shp = "✓ Khớp" if info["shop_pair_ok"] else "✕ Thiếu/lệch"
+                self.key_pair_status_var.set(f"Cặp khóa Issuer: {iss} · Cặp khóa Shop: {shp}")
+            else:
+                self.key_pair_status_var.set("Chưa có bộ khóa RSA-2048 trong thư mục đã chọn.")
         self.issuer_fp_var.set(info["issuer_fingerprint"] or "Chưa có issuer_public.pem")
         self.shop_fp_var.set(info["shop_fingerprint"] or "Chưa có shop_public.pem")
 
@@ -2431,56 +3012,28 @@ class App(tk.Tk):
         if not tbl:
             return
         tbl.delete(*tbl.get_children())
-        for i, rec in enumerate(self.csv_preview_rows):
-            tbl.insert("", "end", iid=str(i), values=(
-                rec["tracking_id"], helpers.format_vnd(rec["cod"]),
-                helpers.format_vnd(rec["shipping_fee"]), helpers.format_vnd(rec["shop_amount"]),
-            ))
-
-    def add_csv_draft_row(self):
-        tid = self.new_tid.get().strip()
-        cod_s = self.new_cod.get().strip()
-        fee_s = self.new_fee.get().strip()
-        if not tid:
-            raise ValueError("Vui lòng nhập mã vận đơn.")
-        if not cod_s.isascii() or not cod_s.isdigit() or not fee_s.isascii() or not fee_s.isdigit():
-            raise ValueError("COD và phí ship phải là số nguyên không âm.")
-        cod_v, fee_v = int(cod_s), int(fee_s)
-        if fee_v > cod_v:
-            raise ValueError("Phí ship không được lớn hơn tiền COD.")
-        candidate = self.csv_preview_rows + [{
-            "tracking_id": tid, "cod": cod_v, "shipping_fee": fee_v, "shop_amount": cod_v - fee_v,
-        }]
-        validate(candidate)
-        self.csv_preview_rows = candidate
-        self.new_tid.set("")
-        self.new_cod.set("")
-        self.new_fee.set("")
-        self._render_csv_preview()
-        self.status.set(f"Đã thêm vận đơn {tid} vào danh sách CSV. Bấm 'Lưu CSV mới' để lưu file.")
-
-    def remove_csv_draft_row(self):
-        sel = self.csv_table.selection()
-        if not sel:
-            raise ValueError("Hãy chọn dòng cần xóa trong bảng CSV.")
-        idx = int(sel[0])
-        removed = self.csv_preview_rows.pop(idx)
-        self._render_csv_preview()
-        self.status.set(f"Đã xóa vận đơn {removed['tracking_id']} khỏi danh sách CSV.")
-
-    def save_csv_draft(self):
-        if not self.csv_preview_rows:
-            raise ValueError("Danh sách CSV đang trống.")
-        validate(self.csv_preview_rows)
-        path = filedialog.asksaveasfilename(
-            title="Lưu file CSV mới", defaultextension=".csv", filetypes=[("CSV", "*.csv")], parent=self,
-        )
-        if not path:
-            return
-        write_csv(path, self.csv_preview_rows)
-        self.csv_path.set(path)
-        self.status.set(f"Đã lưu {len(self.csv_preview_rows)} vận đơn vào {Path(path).name}.")
-        self._refresh_ui()
+        empty_lbl = getattr(self, "csv_empty_lbl", None)
+        if self.csv_preview_rows:
+            if empty_lbl:
+                empty_lbl.place_forget()
+            for i, rec in enumerate(self.csv_preview_rows):
+                tbl.insert("", "end", iid=str(i), values=(
+                    rec["tracking_id"], helpers.format_vnd(rec["cod"]),
+                    helpers.format_vnd(rec["shipping_fee"]), helpers.format_vnd(rec["shop_amount"]),
+                ))
+        elif empty_lbl:
+            if self.opened is not None:
+                meta = self.opened["metadata"]
+                msg = (
+                    f"Chưa nạp file CSV đầu vào.\n"
+                    f"Phiên đang mở ({meta['session_id']} · v{meta['version']}, {len(self.opened['records'])} vận đơn) "
+                    f"là dữ liệu đã giải mã từ JSON.\n"
+                    f"Chọn file CSV hoặc bấm 'Dùng mẫu' để nạp dữ liệu mới."
+                )
+            else:
+                msg = "Chưa nạp CSV: chọn file từ máy hoặc bấm 'Dùng mẫu' để xem trước."
+            empty_lbl.configure(text=msg)
+            empty_lbl.place(relx=0.5, rely=0.5, anchor="center")
 
     def run_attack_simulation(self, attack_type):
         if self.package is None:
@@ -2509,6 +3062,58 @@ class App(tk.Tk):
         self.attack_output.delete("1.0", "end")
         self.attack_output.configure(state="disabled")
 
+    def _format_chain_status(self, opened):
+        if not opened:
+            return "Chưa mở phiên", "idle"
+        meta = opened["metadata"]
+        ver = meta["version"]
+        chain = opened.get("chain")
+        if chain == "khop" or (ver > 1 and (ver - 1) in self.version_history and meta.get("previous_hash") == integrity.session_hash(self.version_history[ver - 1]["package"])):
+            return f"✓ Khớp v{ver - 1}", "ok"
+        if chain == "khong co phien truoc":
+            return "Không có (phiên v1 đầu tiên)", "idle"
+        return "Chưa đối chiếu phiên trước", "warn"
+
+    @staticmethod
+    def _build_diff_rows(old_records, new_records):
+        diff = helpers.diff_sessions(old_records, new_records)
+        field_labels = {
+            "cod": "Tiền COD",
+            "shipping_fee": "Phí ship",
+            "shop_amount": "Shop nhận",
+        }
+        rows = []
+        for item in diff["changed"]:
+            for field, d in item["changes"].items():
+                sign = "+" if d["delta"] > 0 else ""
+                rows.append((
+                    item["tracking_id"],
+                    field_labels.get(field, field),
+                    helpers.format_vnd(d["old"]),
+                    helpers.format_vnd(d["new"]),
+                    f"{sign}{helpers.format_vnd(d['delta'])}",
+                    "changed",
+                ))
+        for rec in diff["added"]:
+            rows.append((
+                rec["tracking_id"],
+                "Thêm mới",
+                "—",
+                helpers.format_vnd(rec["cod"]),
+                f"+{helpers.format_vnd(rec['cod'])}",
+                "added",
+            ))
+        for rec in diff["removed"]:
+            rows.append((
+                rec["tracking_id"],
+                "Đã xóa",
+                helpers.format_vnd(rec["cod"]),
+                "—",
+                f"-{helpers.format_vnd(rec['cod'])}",
+                "removed",
+            ))
+        return rows, diff
+
     def _refresh_merkle_and_diff(self):
         cv = getattr(self, "merkle_canvas", None)
         if not cv:
@@ -2516,8 +3121,20 @@ class App(tk.Tk):
         if not self.opened or not self.package:
             cv.set_tree(None)
             self.merkle_detail_var.set("Chưa mở phiên nào.")
-            self.chain_info_var.set("Chưa có thông tin chuỗi phiên bản.")
-            self._set_diff_text("Mở phiên và chọn 'Đối chiếu phiên trước' để xem thay đổi giữa hai phiên bản.")
+            self.prev_hash_var.set("Không có")
+            self.sess_hash_var.set("—")
+            self.prev_chain_badge.configure(text="Chờ mở phiên", bg="#E2E8F0", fg=PALETTE["text_muted"])
+            self.sess_meta_badge.configure(text="—")
+            self.copy_prev_hash_btn.set_disabled(True)
+            self.copy_sess_hash_btn.set_disabled(True)
+            if hasattr(self, "merkle_ver_table"):
+                self.merkle_ver_table.delete(*self.merkle_ver_table.get_children())
+            if hasattr(self, "diff_from_cb"):
+                self.diff_from_cb.configure(values=[])
+                self.diff_to_cb.configure(values=[])
+                self.diff_from_var.set("")
+                self.diff_to_var.set("")
+            self._populate_diff_table([], "Chưa mở phiên nào.")
             return
 
         tree = helpers.build_merkle_tree_view(self.opened["records"], self.opened["metadata"])
@@ -2529,29 +3146,110 @@ class App(tk.Tk):
 
         meta = self.opened["metadata"]
         sess_hash = integrity.session_hash(self.package)
-        self.chain_info_var.set(
-            f"{meta['session_id']} v{meta['version']} | {self.opened['chain']} | "
-            f"Prev: {(meta['previous_hash'] or 'None')[:18]}… | Hash: {sess_hash[:18]}…"
-        )
+        prev_hash = meta.get("previous_hash")
+        self.prev_hash_var.set(f"{prev_hash[:26]}…" if prev_hash else "Không có (phiên đầu tiên)")
+        self.sess_hash_var.set(f"{sess_hash[:26]}…")
+        self.copy_prev_hash_btn.set_disabled(not bool(prev_hash))
+        self.copy_sess_hash_btn.set_disabled(False)
+        self.sess_meta_badge.configure(text=f"{meta['session_id']} · v{meta['version']}")
 
+        badge_txt, badge_state = self._format_chain_status(self.opened)
+        badge_styles = {
+            "ok": (PALETTE["success_soft"], PALETTE["success_dark"]),
+            "warn": (PALETTE["warning_soft"], PALETTE["warning_dark"]),
+            "idle": ("#E2E8F0", PALETTE["text_muted"]),
+        }
+        bg, fg = badge_styles[badge_state]
+        self.prev_chain_badge.configure(text=badge_txt, bg=bg, fg=fg)
+
+        # Cập nhật bảng danh sách phiên bản & combobox so sánh
+        versions = sorted(self.version_history.keys())
+        if not versions:
+            versions = [meta["version"]]
+        if hasattr(self, "merkle_ver_table"):
+            self.merkle_ver_table.delete(*self.merkle_ver_table.get_children())
+            for v in versions:
+                entry = self.version_history.get(v)
+                if entry:
+                    rec_cnt = entry["opened"]["metadata"]["record_count"]
+                    link_txt, link_st = self._format_chain_status(entry["opened"])
+                else:
+                    rec_cnt = meta["record_count"]
+                    link_txt, link_st = badge_txt, badge_state
+                tag = "cur" if v == meta["version"] else ("ok" if link_st == "ok" else "warn")
+                self.merkle_ver_table.insert("", "end", iid=str(v), values=(f"v{v}", str(rec_cnt), link_txt), tags=(tag,))
+
+        ver_labels = [f"v{v}" for v in versions]
+        self.diff_from_cb.configure(values=ver_labels)
+        self.diff_to_cb.configure(values=ver_labels)
+        cur_label = f"v{meta['version']}"
+        prev_candidates = [v for v in versions if v < meta["version"]]
         if self.previous_opened:
-            diff = helpers.diff_sessions(self.previous_opened["records"], self.opened["records"])
-            lines = [f"So sánh v{self.previous_opened['metadata']['version']} → v{meta['version']} (Sửa: {len(diff['changed'])} | Thêm: {len(diff['added'])} | Xóa: {len(diff['removed'])})", "-" * 80]
-            for item in diff["changed"]:
-                parts = []
-                for field, d in item["changes"].items():
-                    sign = "+" if d["delta"] > 0 else ""
-                    parts.append(f"{field}: {helpers.format_vnd(d['old'])} → {helpers.format_vnd(d['new'])} ({sign}{helpers.format_vnd(d['delta'])})")
-                lines.append(f"[SỬA]  {item['tracking_id']:<10} | " + " ; ".join(parts))
-            for rec in diff["added"]:
-                lines.append(f"[THÊM] {rec['tracking_id']:<10} | COD: {helpers.format_vnd(rec['cod'])}")
-            for rec in diff["removed"]:
-                lines.append(f"[XÓA]  {rec['tracking_id']:<10} | COD: {helpers.format_vnd(rec['cod'])}")
-            if not diff["changed"] and not diff["added"] and not diff["removed"]:
-                lines.append("Không có thay đổi số liệu giữa hai phiên bản.")
-            self._set_diff_text("\n".join(lines))
+            self.diff_from_var.set(f"v{self.previous_opened['metadata']['version']}")
+            self.diff_to_var.set(cur_label)
+        elif prev_candidates:
+            self.diff_from_var.set(f"v{prev_candidates[-1]}")
+            self.diff_to_var.set(cur_label)
         else:
-            self._set_diff_text("Chưa đối chiếu phiên trước. Bấm 'Đối chiếu phiên trước' để so sánh thay đổi.")
+            self.diff_from_var.set(ver_labels[0])
+            self.diff_to_var.set(cur_label)
+        self._render_selected_diff()
+
+    def _on_merkle_ver_select(self, _event=None):
+        sel = self.merkle_ver_table.selection()
+        if not sel:
+            return
+        ver = int(sel[0])
+        versions = sorted(self.version_history.keys())
+        prev_candidates = [v for v in versions if v < ver]
+        self.diff_to_var.set(f"v{ver}")
+        if prev_candidates:
+            self.diff_from_var.set(f"v{prev_candidates[-1]}")
+        elif versions:
+            self.diff_from_var.set(f"v{versions[0]}")
+        self._render_selected_diff()
+
+    def _render_selected_diff(self):
+        if not hasattr(self, "diff_table"):
+            return
+        from_s = self.diff_from_var.get().lstrip("v")
+        to_s = self.diff_to_var.get().lstrip("v")
+        if not from_s.isdigit() or not to_s.isdigit():
+            self._populate_diff_table([], "Chọn 2 phiên bản để xem so sánh.")
+            return
+        v_from, v_to = int(from_s), int(to_s)
+        old_rec = self._records_for_version(v_from)
+        new_rec = self._records_for_version(v_to)
+        if old_rec is None or new_rec is None:
+            self._populate_diff_table([], "Chưa đủ dữ liệu hai phiên bản — bấm 'Đối chiếu phiên trước' hoặc nạp thêm JSON.")
+            return
+        if v_from == v_to:
+            self._populate_diff_table([], f"Đang chọn cùng phiên bản v{v_to}. Hãy chọn 2 phiên bản khác nhau để so sánh.")
+            return
+        rows, diff = self._build_diff_rows(old_rec, new_rec)
+        summary = f"v{v_from} → v{v_to} · Sửa: {len(diff['changed'])} · Thêm: {len(diff['added'])} · Xóa: {len(diff['removed'])}"
+        if not rows:
+            self._populate_diff_table([], f"v{v_from} → v{v_to}: Không có thay đổi số liệu.")
+        else:
+            self._populate_diff_table(rows, summary)
+
+    def _records_for_version(self, ver):
+        if ver in self.version_history:
+            return self.version_history[ver]["opened"]["records"]
+        if self.opened and self.opened["metadata"]["version"] == ver:
+            return self.opened["records"]
+        if self.previous_opened and self.previous_opened["metadata"]["version"] == ver:
+            return self.previous_opened["records"]
+        return None
+
+    def _populate_diff_table(self, rows, summary_text):
+        self.diff_summary_var.set(summary_text)
+        self.diff_table.delete(*self.diff_table.get_children())
+        if not rows:
+            self.diff_table.insert("", "end", values=("—", summary_text, "—", "—", "—"), tags=("empty",))
+            return
+        for tracking, field, old_v, new_v, delta_v, tag in rows:
+            self.diff_table.insert("", "end", values=(tracking, field, old_v, new_v, delta_v), tags=(tag,))
 
     def _on_merkle_leaf_selected(self, idx):
         if not self.opened or not self.package:
@@ -2563,11 +3261,15 @@ class App(tk.Tk):
         steps = " → ".join(f"[{s['side'][0].upper()}:{s['hash'][:10]}…]" for s in proof) or "(1 lá)"
         self.merkle_detail_var.set(f"L{idx} ({records[idx]['tracking_id']}) | Proof: {steps} | Root: {self.opened['metadata']['merkle_root'][:22]}…")
 
-    def _set_diff_text(self, text):
-        self.diff_text.configure(state="normal")
-        self.diff_text.delete("1.0", "end")
-        self.diff_text.insert("1.0", text)
-        self.diff_text.configure(state="disabled")
+    def copy_prev_hash(self):
+        if not self.opened or not self.opened["metadata"].get("previous_hash"):
+            raise ValueError("Phiên này chưa có hash phiên trước.")
+        self._copy_text(self.opened["metadata"]["previous_hash"], "Hash phiên trước")
+
+    def copy_session_hash(self):
+        if not self.package:
+            raise ValueError("Chưa mở phiên nào.")
+        self._copy_text(integrity.session_hash(self.package), "Hash phiên này")
 
     def copy_merkle_root(self):
         if not self.opened:
@@ -2579,13 +3281,23 @@ class App(tk.Tk):
         self.clipboard_append(text)
         self.status.set(f"Đã sao chép {label} vào clipboard.")
 
+    def _records_for_csv_save(self):
+        if self.edited is not None:
+            validate(self.edited)
+            return self.edited
+        if self.opened is not None and all(self.opened["valid"]):
+            return self.opened["records"]
+        if getattr(self, "csv_preview_rows", None):
+            validate(self.csv_preview_rows)
+            return self.csv_preview_rows
+        raise ValueError("Chưa có dữ liệu hợp lệ để lưu CSV.")
+
     def export_decrypted_csv(self):
-        if not self.opened or not all(self.opened["valid"]):
-            raise ValueError("Cần mở phiên có tất cả bản ghi hợp lệ trước khi xuất CSV.")
-        path = filedialog.asksaveasfilename(title="Xuất CSV đã giải mã", defaultextension=".csv", filetypes=[("CSV", "*.csv")], parent=self)
+        records = self._records_for_csv_save()
+        path = filedialog.asksaveasfilename(title="Lưu file CSV", defaultextension=".csv", filetypes=[("CSV", "*.csv")], parent=self)
         if path:
-            write_csv(path, self.opened["records"])
-            self.status.set(f"Đã xuất CSV giải mã ra {Path(path).name}.")
+            write_csv(path, records)
+            self.status.set(f"Đã lưu {len(records)} vận đơn ra {Path(path).name}.")
 
     def export_report_txt(self):
         if not self.package or not self.opened:
